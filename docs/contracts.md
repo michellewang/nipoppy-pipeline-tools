@@ -1,0 +1,157 @@
+# Contracts
+
+These are the interfaces and file formats the package is built on. Change them here first, then in the code.
+
+| Contract | File | Used by |
+| --- | --- | --- |
+| Tiers, findings, tier results, JSON report, tier output keys | `src/nipoppy_pipeline_checks/findings.py` | every tier, the publication gate, CI summaries |
+| Check ids, tiers, default severities, policy sets | `src/nipoppy_pipeline_checks/catalog.py` | all checks, reviewers |
+| `.pipeline-checks/policy.yml` and `setup.yml` | `src/nipoppy_pipeline_checks/config.py`, `examples/.pipeline-checks/` | every repo |
+| Check registry, policy, tier runner | `src/nipoppy_pipeline_checks/checks/__init__.py` | all checks |
+| Image normalization and allowlist matching | `src/nipoppy_pipeline_checks/images.py` | `safety/image-registry`, `simulation/image-digest` |
+| Bundle discovery, paths, hash, reference resolution | `src/nipoppy_pipeline_checks/bundle.py` | CLI, gates, sync |
+| Mirror layout (`zenodo-record.json` next to an untouched `files/`), `index.json` | `src/nipoppy_pipeline_checks/schemas/mirror.py` | mirror, sync |
+| `zenodo_ids.json` in authoring repos | `src/nipoppy_pipeline_checks/schemas/zenodo_ids.py` | sync, publish helper |
+| CLI | `src/nipoppy_pipeline_checks/cli.py` | users, CI, VM runner, LLM loops |
+
+## Tiers
+
+They run in this order, whatever order `--tiers` gives:
+
+| Tier | What it does |
+| --- | --- |
+| `static` | Reads the bundle's files; nothing runs |
+| `simulation` | Installs the bundle in a temporary study and renders each step's command with Nipoppy's `--simulate`; no container runs |
+| `end-to-end` | Runs the pipeline on test data on the VM |
+| `publication` | Checks right before `nipoppy pipeline upload` |
+| `compatibility` | Checks bundles against the upcoming Nipoppy; report only |
+
+A tier is SKIPPED, never PASSED, when it has no registered checks or a check raises `SkipTier` (a precondition of the whole tier isn't met). A check that can't run on one bundle raises `SkipCheck`; the other checks still run and the result lists it under `skipped_checks`. Only PASSED counts as passing. The `compatibility` tier is report only: its result never changes the exit code.
+
+The end-to-end tier runs a container only if every `safety/*` check ran in the static tier and none blocks. The static tier runs first if it wasn't requested, and its result is included in the report.
+
+## Check ids
+
+Check ids are `<category>/<name>`, listed in `catalog.py`. The static tier has three categories, each with its own rule:
+
+| Category | Rule |
+| --- | --- |
+| `nipoppy/*` | Nipoppy's own bundle validation. Always blocks. |
+| `convention/*` | Style rules. Warnings; `policy.yml` can change their severity. |
+| `safety/*` | Blocks. Only a reviewed exemption in `policy.yml` bypasses it. A blocking safety finding stops the end-to-end tier from running a container. |
+
+Safety check scope:
+
+- `safety/image-registry` checks `CONTAINER_INFO.URI` and each descriptor's `container-image`.
+- `safety/mount-paths` checks `BIND_PATHS`, `ENV_VARS` and bind flags in `CONTAINER_CONFIG.ARGS` (`--bind`, `-B`, `-v`, `--volume`, `--mount`), at config and step level. The host side must start with a `[[NIPOPPY_*]]` path or a pipeline variable declared in `VARIABLES` (its value is set by the study, not the bundle).
+
+Checks in the other tiers use the tier name as the category, e.g. `simulation/command-diff`, `end-to-end/tracker`.
+
+## Configuration
+
+Two files in `<repo root>/.pipeline-checks/`. A missing file means default settings, and the report says so.
+
+| File | Contents | Who edits it |
+| --- | --- | --- |
+| `policy.yml` | `registry_allowlist`, `fail_on_warning`, `severity_overrides`, `script_pipelines`, `exemptions` | Maintainers only; protect with CODEOWNERS |
+| `setup.yml` | `bundle_globs`, `mirror_path`, `e2e_defaults`, `pipelines` | Maintainers and bots |
+
+Per-pipeline setup is keyed by pipeline name. An entry under `versions:` replaces the pipeline-level setup for that version. Names and versions are never parsed from strings.
+
+Pipeline `variables` are one set for both the simulation and end-to-end tiers. Values are paths as seen by Nipoppy in the end-to-end job container, which mounts the VM's caches under `/opt/pipeline-checks`: `licenses/` (e.g. `licenses/freesurfer.txt`), `templateflow/` and `data/` (constants `E2E_*` in `config.py`). The simulation tier only renders them into commands, so they don't need to exist there.
+
+A pipeline entry applies to every pipeline type with that name. Use `versions:` to give same-named pipelines of different types different setups.
+
+`bundle_globs` and `reference` must be relative to the repo root, without `..`. Bundles must be inside the repo root. In a git repo, discovery skips bundles whose `config.json` isn't tracked by git.
+
+End-to-end test data is set in `e2e.data`, with a `type`. The only type so far is `openneuro` (`dataset_id`, `dataset_version`); new types are added to the same field. `e2e.participant_id` and `e2e.session_id` choose what to run. Bidsification pipelines aren't supported by the end-to-end tier yet.
+
+## Policy
+
+- The runner sets each finding's severity from the catalog; a check can't choose it.
+- `severity_overrides` apply to `convention/*` only. Other ids are rejected when the file loads.
+- A finding is exempted if an exemption matches its check id, bundle path and `subject` exactly. Only `safety/*` can be exempted.
+- Errors block unless exempted. Warnings block only with `fail_on_warning: true`. Info never blocks.
+- A check that crashes (including `SystemExit`), returns something other than a list of findings, or reports another check's id produces a `crash` finding. It always blocks and can't be overridden or exempted.
+
+## Report
+
+The JSON report records the tool and Nipoppy versions, the tiers requested, the git commit and whether the working tree had uncommitted changes, and the sha256 of `policy.yml` and `setup.yml`. Bundle paths are relative to the repo root. Each tier result lists the checks that ran (`checks_run`) and those that skipped themselves (`skipped_checks`). Tier outputs go in `extras`, with the keys defined by `SimulationExtras` and `EndToEndExtras`; end-to-end outputs are per step. In simulation outputs, `rendered_commands` holds each step's full command line and `container_command` only its container part; `command_diff` holds, per step, newline-separated lines starting with `+` (flag added), `-` (removed) or `~` (value changed), or `no changes`. Readers ignore unknown fields and refuse a different major `schema_version`. A new tier, status or severity value needs a new major version, because older readers reject unknown values.
+
+## Images
+
+Names are lowercased, `docker://` is removed, Docker Hub and its alias hosts (`index.docker.io`, `registry-1.docker.io`) become `docker.io` and official images get `library/` before comparison, e.g. `docker://nipreps/fmriprep:24.1.1` → `docker.io/nipreps/fmriprep`. Allowlist entries end with `/`, so `docker.io/nipreps/` doesn't allow `docker.io/nipreps-evil/`.
+
+## Zenodo access
+
+All Zenodo calls go through Nipoppy's `nipoppy.zenodo_api.ZenodoAPI`. Until Nipoppy has the missing pieces below, `nipoppy_pipeline_checks.zenodo` holds a small subclass of `ZenodoAPI` that adds only those methods, reusing its HTTP client and errors; it is meant to be moved into Nipoppy.
+
+| Need | `ZenodoAPI` |
+| --- | --- |
+| Download a record's files with MD5 check | `download_record_files` |
+| Latest version of a record | `get_latest_version_id` |
+| Record metadata (keywords, title) | `get_record_metadata` |
+| Records with the Nipoppy keyword / in the community | `search_records(keywords=..., community_id=...)` |
+| Every version of every record, all pages | Missing: `search_records` returns one page and latest versions only |
+| A record's file list and checksums, DOI, concept id | Missing: only private `_get_record` / `_get_files_checksum` |
+| Request community inclusion (for `publish --community`) | `request_community_inclusion` |
+| Open community inclusion requests | Missing |
+
+Missing pieces live in the subclass until they are added to `ZenodoAPI` in Nipoppy. Nothing `ZenodoAPI` already does is reimplemented.
+
+## CLI
+
+```console
+nipoppy-pipeline-check check [BUNDLE ...] --tiers static,simulation \
+  --repo-root . --config-dir .pipeline-checks --reference <dir> \
+  --work-dir <dir> --report report.json
+nipoppy-pipeline-check publish <bundle> --password-file <token file> \
+  [--zenodo-id <id>] [--community]
+```
+
+Exit codes: 0 nothing blocks, 1 something blocks, 2 usage, setup or internal error (missing bundle or config directory, invalid config or YAML, bundle outside the repo, no bundles found, missing output directory, unsupported input, unexpected exception). `--markdown` isn't supported yet.
+
+`--repo-root` sets where bundle globs and the default config directory are resolved. BUNDLES, `--config-dir` and `--reference` given on the command line are resolved from the current directory.
+
+The reference bundle for the command-line diff is, in order: `--reference`, the `reference` in `setup.yml`, then the highest earlier version of the same pipeline among the repo's bundles.
+
+## Bundle files
+
+A bundle is identified by the MD5 checksum of each of its files, by file name (`bundle_files`). This is what `nipoppy pipeline upload` compares and what Zenodo stores for every record file, so a bundle can be matched against a record from its metadata alone, without downloading files. It covers every file, because upload sends every file. A bundle with a subdirectory has no file map; `nipoppy/bundle-layout` reports the subdirectory.
+
+## Mirror layout
+
+```text
+records/<concept_id>/<record_id>/
+    zenodo-record.json   # Zenodo's record JSON, without volatile fields (stats, links)
+    files/               # the record's files, exactly as downloaded
+index.json               # our own index of concepts and their latest versions
+```
+
+`zenodo-record.json` is the record as Zenodo's search API returns it (its default JSON format: `metadata.keywords`, `metadata.communities`, a flat `files` list with `md5:` checksums, `conceptrecid`, `doi`). `files/` is never modified, so its files match the record's MD5 checksums and it can be installed as-is. The record JSON is stored whole (creators, license, description and all), apart from fields that change without a new version, so the mirror is a complete backup and a sync only commits when a record changes.
+
+## Zenodo ids in authoring repos
+
+`zenodo_ids.json` maps concept ids to `{path, record_id}` and has a `schema_version`. Reading refuses another major version. `index.json` in the mirror uses the same version check; its entries call the bundle's `SCHEMA_VERSION` `config_schema_version`.
+
+## End-to-end runtime on the VM
+
+These are the interfaces between the VM setup (`infra/`) and the end-to-end tier:
+
+- **Read-only caches** under `/opt/pipeline-checks`: `licenses/`, `templateflow/`, `data/` (OpenNeuro datasets at `data/openneuro/<dataset_id>/<dataset_version>`) and `containers/` (`<sha256>.sif`, one per image digest). Constants `E2E_*` in `config.py`.
+- **Filling the caches.** The job can't write the caches. The end-to-end tier asks for each item with the command in `$PIPELINE_CHECKS_CACHE_FETCH` and uses the path it prints: `… image docker://<repo>@sha256:<digest>`, `… openneuro <dataset_id> <dataset_version> <participant_id> [<session_id>]`, `… templateflow <template>`. It calls it even when the item is already cached, because the call also marks the item as recently used for cache pruning.
+- **Logs** go under `<work-dir>/logs/`; the VM collects them as artifacts. `StepRun.log_path` is relative to the work directory.
+- Pipeline containers run without network, like on most HPC compute nodes, so everything a pipeline downloads at runtime must come from the caches. The VM keeps a copy of every TemplateFlow template (about 12 GB), refreshed weekly.
+- OpenNeuro datasets keep their full file tree, so the full-dataset simulation sees every participant and session. Imaging files are real only for the participant (and session) being tested; for everyone else they are empty placeholders. Text files (JSON sidecars, TSVs, top-level files) are real everywhere, so metadata can be parsed. Participants fetched for earlier runs keep their real files.
+
+## Reuse of Nipoppy
+
+- Bundles are read with Nipoppy's `load_json`, `DatasetLayout.fname_pipeline_config` and `PipelineTypeEnum`.
+- The `nipoppy/*` checks wrap Nipoppy's own validation (`nipoppy.pipeline_validation.check_pipeline_bundle` and the functions it calls). They must not reimplement it. If reporting the five checks separately needs Nipoppy's validation split into public functions, that change is made in Nipoppy.
+- All Zenodo access goes through `ZenodoAPI` (see above).
+
+## Package layout
+
+Each tier is a subpackage of `checks/`; its `__init__.py` registers the tier's checks (by importing the package's other modules) and sets `COMPLETE`.
+
+Not implemented yet: the `end_to_end`, `publication` and `compatibility` tiers, `Report.to_markdown` and the `publish` command.

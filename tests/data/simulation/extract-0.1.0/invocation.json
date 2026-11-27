@@ -1,0 +1,4 @@
+{
+    "input_dir": "[[NIPOPPY_DPATH_PIPELINE_OUTPUT]]",
+    "output_dir": "[[NIPOPPY_DPATH_PIPELINE_IDP]]"
+}

@@ -1,0 +1,7 @@
+{
+    "bids_dir": "[[NIPOPPY_DPATH_BIDS]]",
+    "output_dir": "[[NIPOPPY_DPATH_PIPELINE_OUTPUT]]",
+    "participant": "[[NIPOPPY_PARTICIPANT_ID]]",
+    "license": "[[LICENSE_FILE]]",
+    "nprocs": 4
+}

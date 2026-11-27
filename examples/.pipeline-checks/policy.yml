@@ -1,0 +1,16 @@
+# What passes. Changing this file can weaken safety: protect it with CODEOWNERS.
+registry_allowlist:          # image repository prefixes, after normalization
+  - docker.io/nipreps/
+  - docker.io/pennlinc/
+  - docker.io/freesurfer/
+fail_on_warning: true        # convention/* warnings block
+severity_overrides:
+  convention/no-default-values: info   # still reported, never blocks
+script_pipelines:
+  - static_FC
+  - fs_stats
+exemptions:                  # only safety/* checks
+  - check_id: safety/image-registry
+    bundle: pipelines/processing/example-1.0.0
+    subject: ghcr.io/example-lab/example
+    reason: Upstream only publishes to GHCR; reviewed in PR #12.
