@@ -1,0 +1,100 @@
+# Weekly check that the end-to-end VM runner is online and healthy.
+#
+# "ping" runs the host self-test on the runner. "watch" runs on a GitHub-hosted
+# runner and waits for ping. If ping fails, or doesn't start within
+# max-wait-minutes, watch opens an issue in this repo (or comments on the open
+# one) and fails, so the run is also marked failed. When ping passes again, the
+# open issue is closed. No credentials beyond the job's GITHUB_TOKEN.
+#
+# The lab org's runner is a separate registration: call this workflow from a
+# scheduled workflow in a lab repo, pinned to a release tag:
+#
+#   on: {schedule: [{cron: "17 6 * * 1"}], workflow_dispatch: {}}
+#   jobs:
+#     heartbeat:
+#       uses: nipoppy/pipeline-checks/.github/workflows/runner-heartbeat.yml@vX.Y.Z
+#       permissions: {actions: read, issues: write}
+name: runner-heartbeat
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      max-wait-minutes:
+        description: How long ping may wait for the runner (it may be busy).
+        type: number
+        default: 120
+  workflow_call:
+    inputs:
+      max-wait-minutes:
+        description: How long ping may wait for the runner (it may be busy).
+        type: number
+        default: 120
+
+permissions: {}
+
+jobs:
+  ping:
+    name: ping
+    runs-on: [self-hosted, e2e]
+    timeout-minutes: 15
+    steps:
+      - name: Host self-test
+        run: cd / && sudo -n -u e2e-job /usr/local/lib/pipeline-checks/self-test.sh
+
+  watch:
+    name: watch
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Wait for ping and alert
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MAX_WAIT: ${{ inputs.max-wait-minutes || 120 }}
+        run: |
+          set -euo pipefail
+          title="End-to-end runner offline or unhealthy"
+          deadline=$(($(date +%s) + MAX_WAIT * 60))
+          state=""
+          while :; do
+            # Called from another workflow, the job is named "<caller job> / ping".
+            state=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+              --jq '[.jobs[] | select(.name == "ping" or (.name | endswith(" / ping")))][0]
+                    | "\(.status) \(.conclusion // "")"')
+            case $state in
+              "completed success") result=ok; break ;;
+              completed*) result="ping failed (${state#completed }): the host self-test found a problem"; break ;;
+            esac
+            if (($(date +%s) > deadline)); then
+              result="ping didn't run within $MAX_WAIT minutes (status: ${state:-unknown}): the runner is offline or busy"
+              break
+            fi
+            sleep 60
+          done
+
+          issue=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title" \
+            --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [[ $result == ok ]]; then
+            echo "Runner is online and healthy."
+            if [[ -n $issue ]]; then
+              gh issue close "$issue" --repo "$REPO" --comment "Runner healthy again: $RUN_URL"
+            fi
+            exit 0
+          fi
+
+          body="Heartbeat $RUN_URL: $result. See infra/README.md (Troubleshooting) in nipoppy/pipeline-checks."
+          if [[ -n $issue ]]; then
+            gh issue comment "$issue" --repo "$REPO" --body "$body"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi
+          echo "::error::$result"
+          exit 1

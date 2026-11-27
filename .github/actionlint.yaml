@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # Label of the end-to-end runner on the VM (see infra/README.md).
+  labels:
+    - e2e
