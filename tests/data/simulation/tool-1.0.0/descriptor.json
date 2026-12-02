@@ -1,0 +1,14 @@
+{
+    "name": "tool",
+    "tool-version": "1.0.0",
+    "description": "A test tool.",
+    "schema-version": "0.5",
+    "command-line": "tool [BIDS_DIR] [OUTPUT_DIR] [PARTICIPANT] [LICENSE] [NPROCS]",
+    "inputs": [
+        {"id": "bids_dir", "name": "BIDS directory", "type": "String", "value-key": "[BIDS_DIR]"},
+        {"id": "output_dir", "name": "Output directory", "type": "String", "value-key": "[OUTPUT_DIR]"},
+        {"id": "participant", "name": "Participant", "type": "String", "value-key": "[PARTICIPANT]", "command-line-flag": "--participant-label"},
+        {"id": "license", "name": "License", "type": "String", "value-key": "[LICENSE]", "command-line-flag": "--license", "optional": true},
+        {"id": "nprocs", "name": "Processes", "type": "Number", "integer": true, "value-key": "[NPROCS]", "command-line-flag": "--nprocs", "optional": true}
+    ]
+}

@@ -1,0 +1,179 @@
+# Reusable workflow: validate the pipelines in a pipeline repo.
+#
+# On pull requests it checks the pipelines changed since the PR base; on other
+# events (schedule, workflow_dispatch) it checks every pipeline. It uploads the
+# JSON report and the Markdown summary as an artifact, and posts or updates one
+# comment on the PR when the PR comes from the same repo. Fork PRs get the job
+# summary only.
+#
+# Call it from a pull_request workflow, pinned to a release tag:
+#
+#   on: {pull_request: {}, schedule: [{cron: "17 5 * * 1"}], workflow_dispatch: {}}
+#   jobs:
+#     validate:
+#       uses: nipoppy/pipeline-tools/.github/workflows/validate.yml@vX.Y.Z
+#       permissions: {contents: read, pull-requests: write}
+#       with:
+#         pipeline-tools-ref: vX.Y.Z
+#         pipeline-tools-version: X.Y.Z
+#
+# The repo's files are read as data; the simulation tier renders commands and
+# runs no container.
+name: validate
+
+on:
+  workflow_call:
+    inputs:
+      pipeline-tools-ref:
+        description: Tag or commit SHA of nipoppy/pipeline-tools to take the action from; use the same ref as in `uses:`.
+        type: string
+        required: true
+      pipeline-tools-version:
+        description: nipoppy-pipeline-tools release on PyPI, or a full commit SHA of nipoppy/pipeline-tools.
+        type: string
+        required: true
+      nipoppy-version:
+        description: "Nipoppy to install: a release, \"main\", or a full commit SHA of nipoppy/nipoppy. Default: the version that comes with nipoppy-pipeline-tools."
+        type: string
+        default: ""
+      tiers:
+        description: "Comma-separated tiers to run. End-to-end and publication have their own workflows, e2e.yml and publish.yml. Default: static,simulation."
+        type: string
+        default: static,simulation
+      config-dir:
+        description: "Directory with policy.yml and setup.yml. Default: .nipoppy-pipeline-tools in the repo root."
+        type: string
+        default: ""
+      upcoming-nipoppy-version:
+        description: "Upcoming Nipoppy version (\"main\" or a full commit SHA of nipoppy/nipoppy) to run the compatibility tier against, in a separate job that never fails the workflow. Set to \"\" to skip that job. Default: main."
+        type: string
+        default: main
+    outputs:
+      exit-code:
+        description: "The CLI's exit code: 0 all checks passed, 1 a check failed, 2 the checks couldn't run."
+        value: ${{ jobs.validate.outputs.exit-code }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      exit-code: ${{ steps.checks.outputs.exit-code }}
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the pipeline-tools action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: nipoppy/pipeline-tools
+          ref: ${{ inputs.pipeline-tools-ref }}
+          path: _pipeline-tools-action
+          persist-credentials: false
+
+      - name: Keep the action checkout out of the git status
+        run: echo "/_pipeline-tools-action/" >>.git/info/exclude
+
+      - name: Run the checks
+        id: checks
+        uses: ./_pipeline-tools-action  # zizmor: ignore[self-repository]
+        with:
+          version: ${{ inputs.pipeline-tools-version }}
+          nipoppy-version: ${{ inputs.nipoppy-version }}
+          tiers: ${{ inputs.tiers }}
+          config-dir: ${{ inputs.config-dir }}
+          changed-since: ${{ github.event.pull_request.base.sha }}
+          report-path: pipeline-tools-report.json
+          markdown-path: pipeline-tools-report.md
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pipeline-tools-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            pipeline-tools-report.json
+            pipeline-tools-report.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Post or update the PR comment
+        if: >-
+          always() &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          [[ -f pipeline-tools-report.md ]] || exit 0
+          marker='<!-- nipoppy-pipeline-tools -->'
+          { echo "$marker"; cat pipeline-tools-report.md; } >comment.md
+          id=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" |
+            head -n 1)
+          if [[ -n $id ]]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md >/dev/null
+          else
+            gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@comment.md >/dev/null
+          fi
+
+  upcoming-nipoppy-version:
+    name: compatibility with upcoming Nipoppy (report only)
+    if: inputs.upcoming-nipoppy-version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the pipeline-tools action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: nipoppy/pipeline-tools
+          ref: ${{ inputs.pipeline-tools-ref }}
+          path: _pipeline-tools-action
+          persist-credentials: false
+
+      - name: Keep the action checkout out of the git status
+        run: echo "/_pipeline-tools-action/" >>.git/info/exclude
+
+      - name: Run the compatibility tier
+        uses: ./_pipeline-tools-action  # zizmor: ignore[self-repository]
+        with:
+          version: ${{ inputs.pipeline-tools-version }}
+          nipoppy-version: ${{ inputs.upcoming-nipoppy-version }}
+          tiers: compatibility
+          config-dir: ${{ inputs.config-dir }}
+          changed-since: ${{ github.event.pull_request.base.sha }}
+          report-path: compatibility-report.json
+          markdown-path: compatibility-report.md
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pipeline-tools-compatibility-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            compatibility-report.json
+            compatibility-report.md
+          if-no-files-found: warn
+          retention-days: 30

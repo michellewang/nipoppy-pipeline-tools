@@ -1,0 +1,35 @@
+# shellcheck shell=bash disable=SC2034  # read by the scripts that source it
+# Host settings for the end-to-end runner VM, installed as
+# /etc/pipeline-tools/host.conf (root:root 0644). Sourced by the scripts in
+# /usr/local/lib/pipeline-tools; unset values use the defaults in common.sh.
+# Changing a path here also needs setup-host.sh to be re-run.
+
+# Cache size limits, in GB (see prune-caches.sh). TemplateFlow and licenses are
+# never pruned.
+# Budget for a 250 GB volume: TemplateFlow ~15, containers 100, data 40,
+# job scratch ~60 (one job at a time), 25 kept free.
+CONTAINERS_MAX_GB=100
+DATA_MAX_GB=40
+
+# The heartbeat fails and prune warns below this much free space, in GB.
+MIN_FREE_GB=25
+
+# RAM kept free for the OS and runner, in GB. Each runner service (and so its
+# jobs) is capped at total RAM minus this; an out-of-memory pipeline fails only
+# its own job. Re-run install-runner.sh --refresh after changing it.
+JOB_MEMORY_RESERVE_GB=4
+
+# Log files bigger than this aren't copied into the job's artifact, in MB.
+LOG_MAX_MB=20
+
+# uv release to install, e.g. 0.9.5. Empty: the latest release.
+UV_VERSION=""
+
+# Packages for cache-fetch.sh, installed in /usr/local/lib/pipeline-tools/venv.
+# Pin versions (e.g. "openneuro-py==X templateflow==Y") once the setup works.
+TOOLS_REQUIREMENTS="openneuro-py templateflow"
+
+# Templates fetched into the TemplateFlow cache by setup-host.sh and refreshed
+# weekly. Pipelines run without network, so every template they use must be
+# here. "all" fetches every template (about 12 GB); otherwise list names.
+TEMPLATEFLOW_PREFETCH="all"

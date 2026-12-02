@@ -1,0 +1,27 @@
+#cloud-config
+# First-boot setup for the end-to-end runner VM (Ubuntu 26.04 LTS on the
+# Alliance cloud). Paste as the instance's user data, after replacing
+# REPLACE_WITH_RELEASE_TAG with the pipeline-tools release to provision from.
+# It only bootstraps: setup-host.sh does the work and can be re-run later.
+# Runner registration needs a token from a human, so it isn't done here
+# (see infra/README.md).
+package_update: true
+package_upgrade: true
+packages:
+  - git
+write_files:
+  - path: /usr/local/sbin/pipeline-tools-bootstrap
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      ref=REPLACE_WITH_RELEASE_TAG
+      src=/usr/local/src/pipeline-tools
+      if [[ ! -d $src/.git ]]; then
+          git clone --quiet --depth 1 --branch "$ref" https://github.com/nipoppy/pipeline-tools.git "$src"
+      fi
+      # The 250 GB volume attached to the instance; check the device name in
+      # the cloud dashboard (usually /dev/vdb).
+      "$src/infra/provision/setup-host.sh" --volume /dev/vdb
+runcmd:
+  - [/usr/local/sbin/pipeline-tools-bootstrap]

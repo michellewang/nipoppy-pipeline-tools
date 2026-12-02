@@ -1,0 +1,110 @@
+# Composite action: install nipoppy-pipeline-tools in its own virtual
+# environment, run `nipoppy-pipeline-tools check`, and publish the Markdown
+# summary to the job summary.
+#
+#   - uses: nipoppy/pipeline-tools@vX.Y.Z
+#     with:
+#       version: X.Y.Z
+#       changed-since: ${{ github.event.pull_request.base.sha }}
+#
+# The checkout must contain enough history for changed-since (fetch-depth: 0).
+# The step fails when the CLI exits non-zero; the outputs are set either way.
+name: Nipoppy pipeline checks
+description: Validate Nipoppy pipeline configs and summarize the result.
+inputs:
+  version:
+    description: nipoppy-pipeline-tools release on PyPI, or a full commit SHA of nipoppy/pipeline-tools.
+    required: true
+  nipoppy-version:
+    description: "Nipoppy to install: a release, \"main\", or a full commit SHA of nipoppy/nipoppy. Default: the version that comes with nipoppy-pipeline-tools."
+    default: ""
+  tiers:
+    description: "Comma-separated tiers to run, from: [static, simulation, end-to-end, publication, compatibility]. Default: static,simulation."
+    default: static,simulation
+  pipelines:
+    description: "Pipeline directories separated by spaces or newlines. Default: every pipeline matched by pipeline_globs in setup.yml."
+    default: ""
+  config-dir:
+    description: "Directory with policy.yml and setup.yml. Default: .nipoppy-pipeline-tools in the repo root."
+    default: ""
+  changed-since:
+    description: "Git ref, e.g. the pull request's base SHA. If set, only pipelines with files changed since it are checked, or every pipeline if a file in config-dir changed. Default: check every pipeline."
+    default: ""
+  repo-root:
+    description: "Repo root, relative to $GITHUB_WORKSPACE. Default: . (the workspace itself)."
+    default: .
+  report-path:
+    description: "Where to write the JSON report, relative to $GITHUB_WORKSPACE. Default: pipeline-tools-report.json."
+    default: pipeline-tools-report.json
+  markdown-path:
+    description: "Where to write the Markdown summary, relative to $GITHUB_WORKSPACE. Default: pipeline-tools-report.md."
+    default: pipeline-tools-report.md
+outputs:
+  exit-code:
+    description: "The CLI's exit code: 0 if all checks passed, 1 if a check failed, 2 if the checks couldn't run."
+    value: ${{ steps.run.outputs.exit-code }}
+  report-path:
+    description: Path of the JSON report.
+    value: ${{ inputs.report-path }}
+  markdown-path:
+    description: Path of the Markdown summary.
+    value: ${{ inputs.markdown-path }}
+runs:
+  using: composite
+  steps:
+    - name: Install
+      id: install
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        NIPOPPY_VERSION: ${{ inputs.nipoppy-version }}
+        VENV: ${{ runner.temp }}/pipeline-tools-venv
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 2; }
+        version_re='^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$'
+        if [[ $VERSION =~ $version_re ]]; then
+          spec="nipoppy-pipeline-tools==$VERSION"
+        elif [[ $VERSION =~ ^[0-9a-f]{40}$ ]]; then
+          spec="nipoppy-pipeline-tools @ git+https://github.com/nipoppy/pipeline-tools@$VERSION"
+        else
+          fail "invalid version: $VERSION"
+        fi
+        packages=("$spec")
+        if [[ $NIPOPPY_VERSION =~ $version_re ]]; then
+          packages+=("nipoppy==$NIPOPPY_VERSION")
+        elif [[ $NIPOPPY_VERSION == main || $NIPOPPY_VERSION =~ ^[0-9a-f]{40}$ ]]; then
+          packages+=("nipoppy @ git+https://github.com/nipoppy/nipoppy@$NIPOPPY_VERSION")
+        elif [[ -n $NIPOPPY_VERSION ]]; then
+          fail "invalid nipoppy-version: $NIPOPPY_VERSION"
+        fi
+        python3 -m venv "$VENV"
+        "$VENV/bin/python" -m pip install --quiet "${packages[@]}"
+        echo "venv=$VENV" >>"$GITHUB_OUTPUT"
+
+    - name: Run the checks
+      id: run
+      shell: bash
+      env:
+        VENV: ${{ steps.install.outputs.venv }}
+        TIERS: ${{ inputs.tiers }}
+        PIPELINES: ${{ inputs.pipelines }}
+        CONFIG_DIR: ${{ inputs.config-dir }}
+        CHANGED_SINCE: ${{ inputs.changed-since }}
+        REPO_ROOT: ${{ inputs.repo-root }}
+        REPORT_PATH: ${{ inputs.report-path }}
+        MARKDOWN_PATH: ${{ inputs.markdown-path }}
+      run: |
+        set -uo pipefail
+        args=(check --tiers "$TIERS" --repo-root "$REPO_ROOT"
+          --report "$REPORT_PATH" --markdown "$MARKDOWN_PATH")
+        [[ -z $CONFIG_DIR ]] || args+=(--config-dir "$CONFIG_DIR")
+        [[ -z $CHANGED_SINCE ]] || args+=(--changed-since "$CHANGED_SINCE")
+        read -r -a pipelines <<<"$(tr '\n' ' ' <<<"$PIPELINES")"
+        rc=0
+        "$VENV/bin/nipoppy-pipeline-tools" "${args[@]}" -- "${pipelines[@]}" || rc=$?
+        if [[ -f $MARKDOWN_PATH ]]; then
+          cat "$MARKDOWN_PATH" >>"$GITHUB_STEP_SUMMARY"
+        fi
+        echo "exit-code=$rc" >>"$GITHUB_OUTPUT"
+        exit "$rc"

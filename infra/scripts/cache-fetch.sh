@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Add an item to the persistent caches, or mark a cached item as used, and print
+# its path as the job sees it (under /opt/pipeline-tools). Runs as e2e-cache
+# through sudo; the job user calls it through $PIPELINE_TOOLS_CACHE_FETCH.
+#
+# Usage:
+#   cache-fetch.sh image docker://REGISTRY/REPO@sha256:DIGEST
+#       -> /opt/pipeline-tools/containers/DIGEST.sif
+#   cache-fetch.sh openneuro DATASET_ID VERSION PARTICIPANT [SESSION]
+#       -> /opt/pipeline-tools/data/openneuro/DATASET_ID/VERSION
+#       (whole tree; imaging files real only for the fetched participants)
+#   cache-fetch.sh templateflow TEMPLATE
+#       -> /opt/pipeline-tools/templateflow (TEMPLATEFLOW_HOME)
+#   cache-fetch.sh templateflow-all
+#       fetches or refreshes every TemplateFlow template
+#
+# Images must be pinned by digest and their registry must be in
+# /etc/pipeline-tools/registry-allowlist. Every call also refreshes the
+# item's modification time, which prune-caches.sh uses as "last used".
+set -euo pipefail
+# shellcheck source=common.sh
+source "${BASH_SOURCE[0]%/*}/common.sh"
+require_user "$CACHE_USER"
+umask 022
+export HOME=$CACHE_ROOT/.home PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8
+
+exec 8<"$CACHE_LOCK_FILE" || die "can't open $CACHE_LOCK_FILE"
+flock -w 3600 8 || die "timed out waiting for the cache lock"
+
+staging() { mktemp -d "$1/.partial-XXXXXXXX"; }
+
+# Normalize an image name as in docs/contracts.md (Images), e.g.
+# docker://nipreps/fmriprep -> docker.io/nipreps/fmriprep.
+normalize_image_name() {
+    local name=${1,,}
+    name=${name#docker://}
+    local first=${name%%/*}
+    if [[ $name != */* || ($first != *.* && $first != *:* && $first != localhost) ]]; then
+        name=docker.io/$name
+    fi
+    case ${name%%/*} in index.docker.io | registry-1.docker.io) name=docker.io/${name#*/} ;; esac
+    if [[ $name == docker.io/* && ${name#docker.io/} != */* ]]; then
+        name=docker.io/library/${name#docker.io/}
+    fi
+    printf '%s\n' "$name"
+}
+
+registry_allowed() {
+    local name=$1 prefix
+    [[ -r $REGISTRY_ALLOWLIST ]] || return 1
+    while read -r prefix; do
+        [[ -z $prefix || $prefix == \#* ]] && continue
+        [[ $prefix == */ ]] || continue  # entries must end with "/"
+        [[ $name == "$prefix"* ]] && return 0
+    done <"$REGISTRY_ALLOWLIST"
+    return 1
+}
+
+fetch_image() {
+    local ref=$1
+    [[ $ref =~ ^(docker://)?([A-Za-z0-9._/:-]+)@sha256:([0-9a-f]{64})$ ]] ||
+        die "image must be pinned by digest (NAME@sha256:<64 hex>): $ref"
+    local name digest
+    name=$(normalize_image_name "${BASH_REMATCH[2]}")
+    digest=${BASH_REMATCH[3]}
+    registry_allowed "$name" || die "registry not allowed on this host: $name"
+
+    local dir=$CACHE_ROOT/containers dest
+    dest=$dir/$digest.sif
+    if [[ ! -f $dest ]]; then
+        log "pulling $name@sha256:$digest"
+        local tmp
+        tmp=$(staging "$dir")
+        mkdir -p "$tmp/cache" "$tmp/tmp"
+        APPTAINER_CACHEDIR=$tmp/cache APPTAINER_TMPDIR=$tmp/tmp \
+            apptainer pull --disable-cache "$tmp/image.sif" "docker://$name@sha256:$digest" >&2
+        chmod 0644 "$tmp/image.sif"
+        mv -T "$tmp/image.sif" "$dest"
+        rm -rf -- "$tmp"
+    fi
+    touch -- "$dest"
+    printf '%s\n' "$MOUNT_ROOT/containers/$digest.sif"
+}
+
+fetch_openneuro() {
+    # The whole dataset tree is kept, but only the tested participant (and
+    # session) has real imaging files; other participants' imaging files are
+    # empty placeholders. Text files (JSON, TSV, ...) are real everywhere.
+    # Verify on the VM: OpenNeuro's GitHub mirror keeps text files in git and
+    # imaging files as git-annex symlinks, and openneuro-py replaces an empty
+    # placeholder when downloading with --include.
+    local dataset=$1 version=$2 participant=$3 session=${4:-}
+    [[ $dataset =~ ^ds[0-9]{6}$ ]] || die "invalid OpenNeuro dataset id: $dataset"
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid OpenNeuro version: $version"
+    [[ $participant =~ ^[A-Za-z0-9]+$ ]] || die "invalid participant id: $participant"
+    [[ -z $session || $session =~ ^[A-Za-z0-9]+$ ]] || die "invalid session id: $session"
+    local parent=$CACHE_ROOT/data/openneuro/$dataset dest tmp
+    dest=$parent/$version
+    if [[ ! -d $dest ]]; then
+        log "cloning the file tree of OpenNeuro $dataset $version"
+        mkdir -p "$parent"
+        tmp=$(staging "$parent")
+        git clone --quiet --depth 1 --branch "$version" \
+            "https://github.com/OpenNeuroDatasets/$dataset.git" "$tmp/data" >&2
+        rm -rf -- "$tmp/data/.git" "$tmp/data/.datalad"
+        # git-annex symlinks point at content that isn't there: make them empty files.
+        find "$tmp/data" -type l -print0 | while IFS= read -r -d '' link; do
+            rm -- "$link" && : >"$link"
+        done
+        chmod -R a+rX "$tmp/data"
+        mv -T "$tmp/data" "$dest"
+        rm -rf -- "$tmp"
+    fi
+    local subject_dir=sub-$participant
+    [[ -n $session ]] && subject_dir+=/ses-$session
+    local marker=$dest/.pipeline-tools-fetched/${subject_dir//\//_}
+    if [[ ! -e $marker ]]; then
+        log "downloading $subject_dir of OpenNeuro $dataset $version"
+        "$PC_LIB/venv/bin/openneuro-py" download --dataset "$dataset" --tag "$version" \
+            --target-dir "$dest" --include "$subject_dir" >&2
+        mkdir -p "${marker%/*}"
+        : >"$marker"
+        chmod -R a+rX "$dest"
+    fi
+    touch -- "$dest"
+    printf '%s\n' "$MOUNT_ROOT/data/openneuro/$dataset/$version"
+}
+
+fetch_templateflow() {
+    local template=$1
+    [[ $template =~ ^[A-Za-z0-9]+$ ]] || die "invalid TemplateFlow template: $template"
+    # TemplateFlow manages its own home (skeleton plus downloaded files), so it
+    # writes in place; the cache lock keeps prune and other fetches out.
+    TEMPLATEFLOW_HOME=$CACHE_ROOT/templateflow "$PC_LIB/venv/bin/python" -c \
+        'import sys; from templateflow import api; api.get(sys.argv[1])' "$template" >&2
+    chmod -R a+rX "$CACHE_ROOT/templateflow"
+    [[ -d $CACHE_ROOT/templateflow/tpl-$template ]] && touch -- "$CACHE_ROOT/templateflow/tpl-$template"
+    printf '%s\n' "$MOUNT_ROOT/templateflow"
+}
+
+fetch_templateflow_all() {
+    # api.get with no filters downloads every file of a template; files already
+    # present are skipped. Check this against the installed templateflow release.
+    TEMPLATEFLOW_HOME=$CACHE_ROOT/templateflow "$PC_LIB/venv/bin/python" -c \
+        'from templateflow import api; [api.get(t) for t in api.templates()]' >&2
+    chmod -R a+rX "$CACHE_ROOT/templateflow"
+    printf '%s\n' "$MOUNT_ROOT/templateflow"
+}
+
+case ${1:-} in
+    image) [[ $# -eq 2 ]] || die "usage: image REF"; fetch_image "$2" ;;
+    openneuro) [[ $# -eq 4 || $# -eq 5 ]] || die "usage: openneuro DATASET_ID VERSION PARTICIPANT [SESSION]"
+        fetch_openneuro "$2" "$3" "$4" "${5:-}" ;;
+    templateflow) [[ $# -eq 2 ]] || die "usage: templateflow TEMPLATE"; fetch_templateflow "$2" ;;
+    templateflow-all) [[ $# -eq 1 ]] || die "usage: templateflow-all"; fetch_templateflow_all ;;
+    *) die "usage: cache-fetch.sh {image REF | openneuro DATASET_ID VERSION PARTICIPANT [SESSION] | templateflow TEMPLATE | templateflow-all}" ;;
+esac

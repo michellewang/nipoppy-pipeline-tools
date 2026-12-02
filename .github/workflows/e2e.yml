@@ -1,0 +1,145 @@
+# Reusable workflow: run the end-to-end tier on the self-hosted VM runner.
+#
+# Call it from a maintainer-triggered workflow (workflow_dispatch, an "e2e"
+# label, or "/e2e" on a community request issue), pinned to a release tag:
+#
+#   jobs:
+#     e2e:
+#       uses: nipoppy/pipeline-tools/.github/workflows/e2e.yml@vX.Y.Z
+#       with:
+#         pipelines: pipelines/processing/mriqc-24.0.2
+#         pipeline-tools-version: X.Y.Z
+#
+# The VM's runner group must allow only this workflow (at the pinned ref) and
+# runner-heartbeat.yml; see infra/README.md.
+#
+# Nothing from the calling repo is executed: the checkout is passed to the job
+# user as data, the CLI comes from PyPI (or an upstream commit), and policy.yml
+# is taken from the default branch, so a pull request can't loosen it.
+name: end-to-end
+
+on:
+  workflow_call:
+    inputs:
+      pipelines:
+        description: Pipeline directories relative to the repo root, separated by spaces or newlines.
+        type: string
+        required: true
+      pipeline-tools-version:
+        description: nipoppy-pipeline-tools release on PyPI, or a full commit SHA on a branch or tag of nipoppy/pipeline-tools.
+        type: string
+        required: true
+      timeout-minutes:
+        description: "Job timeout, including waiting for another end-to-end job to finish. The tier itself gets 30 minutes less. Default: 780 (13 hours)."
+        type: number
+        default: 780
+    outputs:
+      exit-code:
+        description: "The CLI's exit code: 0 all checks passed, 1 a check failed, 2 the checks couldn't run, 124 timed out."
+        value: ${{ jobs.end-to-end.outputs.exit-code }}
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Refuse forks and check inputs
+        env:
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          COMMENT_ON_PR: ${{ github.event.issue.pull_request && 'true' || '' }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
+          PIPELINES: ${{ inputs.pipelines }}
+          VERSION: ${{ inputs.pipeline-tools-version }}
+          TIMEOUT: ${{ inputs.timeout-minutes }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          if [[ -n $PR_HEAD_REPO && $PR_HEAD_REPO != "$REPO" ]]; then
+            fail "pull requests from forks never run end-to-end ($PR_HEAD_REPO)"
+          fi
+          if [[ $EVENT_NAME == issue_comment ]]; then
+            [[ -z $COMMENT_ON_PR ]] || fail "/e2e works on community request issues, not on pull requests; use the e2e label"
+            case $COMMENT_ASSOCIATION in
+              OWNER | MEMBER | COLLABORATOR) ;;
+              *) fail "/e2e comments from $COMMENT_ASSOCIATION users are ignored" ;;
+            esac
+          fi
+
+          [[ $VERSION =~ ^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$ ||
+             $VERSION =~ ^[0-9a-f]{40}$ ]] || fail "invalid pipeline-tools-version: $VERSION"
+          [[ $TIMEOUT =~ ^[0-9]+$ ]] && ((TIMEOUT >= 60 && TIMEOUT <= 4320)) ||
+            fail "timeout-minutes must be between 60 and 4320"
+          read -r -a pipelines <<<"$(tr '\n' ' ' <<<"$PIPELINES")"
+          [[ ${#pipelines[@]} -gt 0 ]] || fail "no pipelines given"
+          for b in "${pipelines[@]}"; do
+            [[ $b =~ ^zenodo:[0-9]+$ ]] && continue
+            [[ $b =~ ^[A-Za-z0-9._+][A-Za-z0-9._+/-]*$ && /$b/ != */../* && /$b/ != */./* && $b != *//* ]] ||
+              fail "invalid pipeline path: $b"
+          done
+
+  end-to-end:
+    needs: guard
+    runs-on: [self-hosted, e2e]
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      exit-code: ${{ steps.run.outputs.exit-code }}
+    steps:
+      - name: Check out the repo (read as data only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: input/repo
+          persist-credentials: false
+
+      - name: Check out policy.yml from the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: base
+          persist-credentials: false
+          sparse-checkout: .nipoppy-pipeline-tools/policy.yml
+          sparse-checkout-cone-mode: false
+
+      - name: Assemble the config directory
+        run: |
+          set -euo pipefail
+          mkdir -p input/config output
+          if [[ -f input/repo/.nipoppy-pipeline-tools/setup.yml ]]; then
+            cp input/repo/.nipoppy-pipeline-tools/setup.yml input/config/
+          fi
+          if [[ -f base/.nipoppy-pipeline-tools/policy.yml ]]; then
+            cp base/.nipoppy-pipeline-tools/policy.yml input/config/
+          fi
+
+      - name: Run the end-to-end tier
+        id: run
+        env:
+          PIPELINES: ${{ inputs.pipelines }}
+          VERSION: ${{ inputs.pipeline-tools-version }}
+          TIMEOUT: ${{ inputs.timeout-minutes }}
+        run: |
+          set -uo pipefail
+          read -r -a pipelines <<<"$(tr '\n' ' ' <<<"$PIPELINES")"
+          rc=0
+          # Takes the host-wide lock, so only one end-to-end job runs at a time.
+          /usr/local/lib/pipeline-tools/submit.sh \
+            --input input --output output \
+            --pipeline-tools "$VERSION" --timeout-minutes "$((TIMEOUT - 30))" \
+            -- "${pipelines[@]}" || rc=$?
+          echo "exit-code=$rc" >>"$GITHUB_OUTPUT"
+          exit "$rc"
+
+      - name: Upload the report and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: end-to-end-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output/
+          if-no-files-found: warn
+          retention-days: 30

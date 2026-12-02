@@ -1,0 +1,14 @@
+{
+    "NAME": "extract",
+    "VERSION": "0.1.0",
+    "PIPELINE_TYPE": "extraction",
+    "SCHEMA_VERSION": "1",
+    "PROC_DEPENDENCIES": [{"NAME": "tool", "VERSION": "1.0.0"}],
+    "STEPS": [
+        {
+            "INVOCATION_FILE": "invocation.json",
+            "DESCRIPTOR_FILE": "descriptor.json",
+            "ANALYSIS_LEVEL": "group"
+        }
+    ]
+}

@@ -1,0 +1,11 @@
+{
+    "name": "extract",
+    "tool-version": "0.1.0",
+    "description": "A test extractor.",
+    "schema-version": "0.5",
+    "command-line": "extract [INPUT_DIR] [OUTPUT_DIR]",
+    "inputs": [
+        {"id": "input_dir", "name": "Input directory", "type": "String", "value-key": "[INPUT_DIR]"},
+        {"id": "output_dir", "name": "Output directory", "type": "String", "value-key": "[OUTPUT_DIR]"}
+    ]
+}
