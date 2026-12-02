@@ -8,14 +8,9 @@
 #       uses: nipoppy/pipeline-tools/.github/workflows/e2e.yml@vX.Y.Z
 #       with:
 #         pipelines: pipelines/processing/mriqc-24.0.2
-#         pipeline-tools-version: X.Y.Z
 #
 # The VM's runner group must allow only this workflow (at the pinned ref) and
 # runner-heartbeat.yml; see infra/README.md.
-#
-# Nothing from the calling repo is executed: the checkout is passed to the job
-# user as data, the CLI comes from PyPI (or an upstream commit), and policy.yml
-# is taken from the default branch, so a pull request can't loosen it.
 name: end-to-end
 
 on:
@@ -26,9 +21,9 @@ on:
         type: string
         required: true
       pipeline-tools-version:
-        description: nipoppy-pipeline-tools release on PyPI, or a full commit SHA on a branch or tag of nipoppy/pipeline-tools.
+        description: "nipoppy-pipeline-tools release on PyPI, or a full commit SHA on a branch or tag of nipoppy/pipeline-tools. Default: the commit this workflow was called at."
         type: string
-        required: true
+        default: ""
       timeout-minutes:
         description: "Job timeout, including waiting for another end-to-end job to finish. The tier itself gets 30 minutes less. Default: 780 (13 hours)."
         type: number
@@ -55,7 +50,7 @@ jobs:
           COMMENT_ON_PR: ${{ github.event.issue.pull_request && 'true' || '' }}
           COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
           PIPELINES: ${{ inputs.pipelines }}
-          VERSION: ${{ inputs.pipeline-tools-version }}
+          VERSION: ${{ inputs.pipeline-tools-version || job.workflow_sha }}
           TIMEOUT: ${{ inputs.timeout-minutes }}
         run: |
           set -euo pipefail
@@ -121,7 +116,7 @@ jobs:
         id: run
         env:
           PIPELINES: ${{ inputs.pipelines }}
-          VERSION: ${{ inputs.pipeline-tools-version }}
+          VERSION: ${{ inputs.pipeline-tools-version || job.workflow_sha }}
           TIMEOUT: ${{ inputs.timeout-minutes }}
         run: |
           set -uo pipefail
