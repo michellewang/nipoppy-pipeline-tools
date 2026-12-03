@@ -83,23 +83,27 @@ def check_runs(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
 def check_variables(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
     """Report variables that setup.yml doesn't set or that are left unrendered."""
     result = simulation(bundle, ctx)
-    messages = {
+    findings = {
         name: (
             f"Variable {name} is declared in {CONFIG_FILENAME} but setup.yml "
-            f"doesn't set it for {bundle.pipeline_name} {bundle.pipeline_version}."
+            f"doesn't set it for {bundle.pipeline_name} {bundle.pipeline_version}.",
+            CONFIG_FILENAME,
         )
         for name in result.missing_variables
     }
     for step in _simulated(result):
         for where, text in _rendered_texts(step):
             for name in VARIABLE.findall(text):
-                messages.setdefault(
+                findings.setdefault(
                     name,
-                    f"[[{name}]] is left in the {where} of step {step.name}.",
+                    (
+                        f"[[{name}]] is left in the {where} of step {step.name}.",
+                        _source_file(step, where),
+                    ),
                 )
     return [
-        Finding("simulation/variables", message, file=CONFIG_FILENAME, subject=name)
-        for name, message in sorted(messages.items())
+        Finding("simulation/variables", message, file=file, subject=name)
+        for name, (message, file) in sorted(findings.items())
     ]
 
 
@@ -120,7 +124,7 @@ def check_nipoppy_placeholders(bundle: Bundle, ctx: CheckContext) -> list[Findin
                         "simulation/nipoppy-placeholders",
                         f"{placeholder} is left in the {where} of step "
                         f"{step.name} after substitution.",
-                        file=step.invocation_file,
+                        file=_source_file(step, where),
                         subject=placeholder,
                     )
                 )
@@ -296,6 +300,18 @@ def container_uri(bundle: Bundle, ctx: CheckContext) -> str | None:
 
 def _simulated(result: SimulationResult) -> list[StepResult]:
     return [step for step in result.steps.values() if step.error is None]
+
+
+def _source_file(step: StepResult, where: str) -> str | None:
+    """Return the bundle file that the rendered text ``where`` comes from."""
+    # The command line is the descriptor's template filled in from the
+    # invocation; the container command comes from config.json.
+    return {
+        "invocation": step.invocation_file,
+        "descriptor": step.descriptor_file,
+        "command line": step.descriptor_file,
+        "container command": CONFIG_FILENAME,
+    }[where]
 
 
 def _rendered_texts(step: StepResult) -> list[tuple[str, str]]:
