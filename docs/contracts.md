@@ -112,7 +112,7 @@ nipoppy-pipeline-tools publish --changed-since <ref> --zenodo-token-file <token 
   [--community] [--yes] [--summary <path>]
 ```
 
-`check` also takes `--markdown <path>` (the Markdown summary above) and `--changed-since <ref>`.
+`check` also takes `--markdown <path>` (the Markdown summary above) and `--changed-since <ref>`. It always ends by printing the number of pipelines checked and failed, then each failure and each non-exempted warning as `<pipeline>/<file>: <check id>: <message>`. `--github-annotations` also prints each of them as a GitHub Actions `::error` or `::warning` command for the finding's file (the pipeline's `config.json` when the finding has none); the composite action passes it.
 
 `check` and `publish` both take `--zenodo-ids <path>` (default `<repo root>/zenodo_ids.json`), `--default-branch` (default `main`) and `--no-clean-tree-check`, which configure the publication tier. `check` also takes `--validated-report <report.json>`, the report of the validation being published.
 
