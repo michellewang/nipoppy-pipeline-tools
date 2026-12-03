@@ -21,6 +21,7 @@ from nipoppy.zenodo_api import ZenodoAPIError
 
 from nipoppy_pipeline_tools import __version__
 from nipoppy_pipeline_tools.bundle import (
+    CONFIG_FILENAME,
     Bundle,
     bundle_files,
     discover_bundles,
@@ -34,7 +35,13 @@ from nipoppy_pipeline_tools.config import (
     ChecksConfig,
     load_config,
 )
-from nipoppy_pipeline_tools.findings import TIER_ORDER, PipelineReport, Report, Tier
+from nipoppy_pipeline_tools.findings import (
+    TIER_ORDER,
+    PipelineReport,
+    Report,
+    Severity,
+    Tier,
+)
 from nipoppy_pipeline_tools.nipoppy_cli import upload_pipeline
 from nipoppy_pipeline_tools.schemas.zenodo_ids import ZENODO_IDS_FILENAME, ZenodoIds
 from nipoppy_pipeline_tools.sync import (
@@ -233,6 +240,11 @@ def main() -> None:
     help="JSON report of an earlier check run on the same files. Only used by "
     "the publication tier, which requires that its required tiers passed there.",
 )
+@click.option(
+    "--github-annotations",
+    is_flag=True,
+    help="Also print failures and warnings as GitHub Actions annotations.",
+)
 @_publication_options
 def check(
     bundles: tuple[str, ...],
@@ -245,6 +257,7 @@ def check(
     markdown_path: Path | None,
     changed_since: str | None,
     validated_report: Path | None,
+    github_annotations: bool,
     zenodo_ids_path: Path | None,
     default_branch: str,
     no_clean_tree_check: bool,
@@ -337,6 +350,11 @@ def check(
         report.write_json(report_path)
     if markdown_path:
         markdown_path.write_text(report.to_markdown())
+    if report.pipelines:
+        click.echo(_text_summary(report))
+    if github_annotations:
+        for line in _annotation_lines(report):
+            click.echo(line)
     raise SystemExit(EXIT_BLOCKING if report.blocking else EXIT_OK)
 
 
@@ -520,14 +538,84 @@ def _add_end_to_end(report: Report, end_to_end: Report) -> None:
     )
 
 
+def _findings(report: Report):
+    """Yield the path of each finding's file (or bundle) and the finding."""
+    for bundle in report.pipelines:
+        for result in bundle.tiers.values():
+            for finding in result.findings:
+                path = bundle.path
+                if finding.file:
+                    path = f"{path}/{finding.file}"
+                yield path, finding
+
+
 def _blocking_lines(report: Report) -> list[str]:
     return [
-        f"  {bundle.path}: {finding.check_id}: {finding.message}"
-        for bundle in report.pipelines
-        for result in bundle.tiers.values()
-        for finding in result.findings
+        f"  {path}: {finding.check_id}: {finding.message}"
+        for path, finding in _findings(report)
         if finding.blocking
     ]
+
+
+def _warning_lines(report: Report) -> list[str]:
+    return [
+        f"  {path}: {finding.check_id}: {finding.message}"
+        for path, finding in _findings(report)
+        if not finding.blocking
+        and not finding.exempted
+        and finding.severity == Severity.WARNING
+    ]
+
+
+def _text_summary(report: Report) -> str:
+    """Return the failures and warnings of ``report`` as plain text."""
+    failed = sum(
+        any(f.blocking for r in bundle.tiers.values() for f in r.findings)
+        for bundle in report.pipelines
+    )
+    count = len(report.pipelines)
+    lines = [
+        f"Checked {count} pipeline{'' if count == 1 else 's'}: "
+        + (f"{failed} failed." if failed else "all passed.")
+    ]
+    for title, items in (
+        ("Failures:", _blocking_lines(report)),
+        ("Warnings:", _warning_lines(report)),
+    ):
+        if items:
+            lines += [title, *items]
+    return "\n".join(lines)
+
+
+def _annotation_lines(report: Report) -> list[str]:
+    """Return GitHub Actions error and warning commands for ``report``'s findings.
+
+    Failures become errors and other warnings become warnings; each points at
+    the finding's file, or the pipeline's config.json if it has none.
+    """
+    lines = []
+    for path, finding in _findings(report):
+        if finding.blocking:
+            level = "error"
+        elif not finding.exempted and finding.severity == Severity.WARNING:
+            level = "warning"
+        else:
+            continue
+        if not finding.file:
+            path = f"{path}/{CONFIG_FILENAME}"
+        properties = (
+            f"file={_escape(path, True)},title={_escape(finding.check_id, True)}"
+        )
+        lines.append(f"::{level} {properties}::{_escape(finding.message)}")
+    return lines
+
+
+def _escape(text: str, is_property: bool = False) -> str:
+    """Escape ``text`` for a GitHub Actions workflow command."""
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if is_property:
+        text = text.replace(":", "%3A").replace(",", "%2C")
+    return text
 
 
 @main.command()

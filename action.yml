@@ -1,6 +1,7 @@
 # Composite action: install nipoppy-pipeline-tools in its own virtual
 # environment, run `nipoppy-pipeline-tools check`, and publish the Markdown
-# summary to the job summary.
+# summary to the job summary. Failures and warnings are also printed in the log
+# and shown as annotations on the files they are about.
 #
 #   - uses: nipoppy/pipeline-tools@vX.Y.Z
 #     with:
@@ -97,7 +98,7 @@ runs:
       run: |
         set -uo pipefail
         args=(check --tiers "$TIERS" --repo-root "$REPO_ROOT"
-          --report "$REPORT_PATH" --markdown "$MARKDOWN_PATH")
+          --report "$REPORT_PATH" --markdown "$MARKDOWN_PATH" --github-annotations)
         [[ -z $CONFIG_DIR ]] || args+=(--config-dir "$CONFIG_DIR")
         [[ -z $CHANGED_SINCE ]] || args+=(--changed-since "$CHANGED_SINCE")
         read -r -a pipelines <<<"$(tr '\n' ' ' <<<"$PIPELINES")"

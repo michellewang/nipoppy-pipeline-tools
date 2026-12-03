@@ -238,6 +238,7 @@ class TestSimulationTier:
         [finding] = by_id(result, "simulation/variables")
         assert finding.subject == "LICENSE_FILE"
         assert "setup.yml" in finding.message
+        assert finding.file == "config.json"
         assert finding.blocking and result.status == TierStatus.FAILED
         # Still rendered, with the variable left in it; nothing created for the bind.
         assert by_id(result, "simulation/runs") == []
@@ -250,6 +251,17 @@ class TestSimulationTier:
         [finding] = by_id(result, "simulation/variables")
         assert finding.subject == "OTHER"
         assert "invocation of step default" in finding.message
+        assert finding.file == "invocation.json"
+
+    def test_variable_left_in_descriptor(self, repo, tmp_path, digests):
+        # e.g. [[NO_SUBMM_RECON]] in the command line for a [NO_SUBMM_RECON] input.
+        descriptor = json.loads((DATA / "tool-1.0.0" / "descriptor.json").read_text())
+        descriptor["command-line"] += " [[NO_SUCH_INPUT]]"
+        bundle = make_bundle(repo, files={"descriptor.json": descriptor})
+        result = run_tier(Tier.SIMULATION, bundle, make_ctx(tmp_path, [bundle]))
+        [finding] = by_id(result, "simulation/variables")
+        assert finding.subject == "NO_SUCH_INPUT"
+        assert finding.file == "descriptor.json"
 
     def test_nipoppy_placeholder_left(self, repo, tmp_path, digests):
         bundle = make_bundle(

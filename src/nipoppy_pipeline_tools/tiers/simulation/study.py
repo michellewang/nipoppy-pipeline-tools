@@ -69,6 +69,7 @@ class StepResult:
 
     name: str
     invocation_file: str | None = None
+    descriptor_file: str | None = None
     tool_command: str | None = None
     container_command: str | None = None
     image: str | None = None
@@ -279,6 +280,8 @@ def _simulate_step(
             return result
         if step_config.INVOCATION_FILE is not None:
             result.invocation_file = str(step_config.INVOCATION_FILE)
+        if step_config.DESCRIPTOR_FILE is not None:
+            result.descriptor_file = str(step_config.DESCRIPTOR_FILE)
         [(participant_id, session_id)] = probe.apply_analysis_level(
             [(PARTICIPANT_ID, SESSION_ID)], step_config.ANALYSIS_LEVEL
         )
