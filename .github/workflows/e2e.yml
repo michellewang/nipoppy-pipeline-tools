@@ -1,17 +1,13 @@
 # Reusable workflow: run the end-to-end tier on the self-hosted VM runner.
 #
-# Call it from a maintainer-triggered workflow (workflow_dispatch, an "e2e"
-# label, or "/e2e" on a community request issue), pinned to a release tag:
-#
 #   jobs:
 #     e2e:
 #       uses: nipoppy/pipeline-tools/.github/workflows/e2e.yml@vX.Y.Z
 #       with:
 #         pipelines: pipelines/processing/mriqc-24.0.2
 #
-# The VM's runner group must allow only this workflow (at the pinned ref) and
-# runner-heartbeat.yml, and the VM's ALLOWED_WORKFLOWS must list the caller; see
-# infra/README.md.
+# To test a pull request, start the caller from the default branch and pass the
+# pull request's head commit as `ref`.
 name: end-to-end
 
 on:
@@ -21,12 +17,16 @@ on:
         description: Pipeline directories relative to the repo root, separated by spaces or newlines.
         type: string
         required: true
+      ref:
+        description: "Branch, tag or commit of the caller's repo with the pipelines to test. Default: the commit the run is for."
+        type: string
+        default: ""
       pipeline-tools-version:
         description: "nipoppy-pipeline-tools release on PyPI, or a full commit SHA on a branch or tag of nipoppy/pipeline-tools. Default: the commit this workflow was called at."
         type: string
         default: ""
       timeout-minutes:
-        description: "Job timeout, including waiting for another end-to-end job to finish. The tier itself gets 30 minutes less. Default: 780 (13 hours)."
+        description: "Job timeout, including waiting for another end-to-end job to finish. Default: 780 (13 hours)."
         type: number
         default: 780
     outputs:
@@ -61,7 +61,7 @@ jobs:
             fail "pull requests from forks never run end-to-end ($PR_HEAD_REPO)"
           fi
           if [[ $EVENT_NAME == issue_comment ]]; then
-            [[ -z $COMMENT_ON_PR ]] || fail "/e2e works on community request issues, not on pull requests; use the e2e label"
+            [[ -z $COMMENT_ON_PR ]] || fail "/e2e comments work on issues, not on pull requests; use a label instead"
             case $COMMENT_ASSOCIATION in
               OWNER | MEMBER | COLLABORATOR) ;;
               *) fail "/e2e comments from $COMMENT_ASSOCIATION users are ignored" ;;
@@ -90,6 +90,7 @@ jobs:
       - name: Check out the repo (read as data only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           path: input/repo
           persist-credentials: false
 
