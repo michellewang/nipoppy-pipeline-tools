@@ -80,6 +80,7 @@ run_env=(
     "APPTAINER_NO_HOME=1"
     "APPTAINER_NET=1"
     "APPTAINER_NETWORK=none"
+    "APPTAINERENV_TEMPLATEFLOW_AUTOUPDATE=0"  # disable autoupdates
     "PIPELINE_TOOLS_CACHE_FETCH=sudo -n -u $CACHE_USER $PC_LIB/cache-fetch.sh"
 )
 
