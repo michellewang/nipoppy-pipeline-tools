@@ -136,10 +136,16 @@ jobs:
           VERSION: ${{ inputs.pipeline-tools-version || job.workflow_sha }}
           NIPOPPY_VERSION: ${{ inputs.nipoppy-version }}
           REPO: ${{ job.workflow_repository }}
+          GH_TOKEN: ${{ github.token }}
           TOOLS_VENV: ${{ runner.temp }}/pipeline-tools-venv
         run: &install-tools |
           set -euo pipefail
           if [[ $VERSION =~ ^[0-9a-f]{40}$ ]]; then
+            # Called by an annotated tag, job.workflow_sha is the tag object's
+            # SHA, which uv refuses: use the commit the tag points to.
+            if commit=$(gh api "repos/$REPO/git/tags/$VERSION" --jq .object.sha 2>/dev/null); then
+              VERSION=$commit
+            fi
             packages=("nipoppy-pipeline-tools @ git+https://github.com/$REPO@$VERSION")
           else
             packages=("nipoppy-pipeline-tools==$VERSION")
@@ -203,6 +209,7 @@ jobs:
           VERSION: ${{ inputs.pipeline-tools-version || job.workflow_sha }}
           NIPOPPY_VERSION: ${{ inputs.nipoppy-version }}
           REPO: ${{ job.workflow_repository }}
+          GH_TOKEN: ${{ github.token }}
         run: *install-tools
 
       - name: Install the pipeline
@@ -330,6 +337,7 @@ jobs:
           VERSION: ${{ inputs.pipeline-tools-version || job.workflow_sha }}
           NIPOPPY_VERSION: ${{ inputs.nipoppy-version }}
           REPO: ${{ job.workflow_repository }}
+          GH_TOKEN: ${{ github.token }}
         run: *install-tools
 
       - name: Draft the config files
