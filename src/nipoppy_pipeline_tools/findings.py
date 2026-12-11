@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, TypedDict
@@ -71,6 +72,20 @@ class Finding:
     exempted: bool = False
     blocking: bool = False
 
+    @property
+    def is_warning(self) -> bool:
+        """Whether this is a non-blocking, non-exempted warning to show."""
+        return (
+            not self.blocking
+            and not self.exempted
+            and self.severity == Severity.WARNING
+        )
+
+
+def _now() -> str:
+    """Return the local time with its UTC offset, e.g. 2026-12-09T16:18:56-05:00."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
 
 class SimulationExtras(TypedDict, total=False):
     """Keys that the simulation tier writes to ``TierResult.extras``."""
@@ -100,6 +115,7 @@ class EndToEndExtras(TypedDict, total=False):
     dataset: str  # e.g. openneuro:ds000114@1.0.2
     participant_id: str
     session_id: str
+    image: str  # CONTAINER_INFO.URI, e.g. docker://nipreps/mriqc:24.0.2
     image_digest: str  # digest of the image that actually ran
     steps: dict[str, StepRun]  # step name -> outcome
     untracked_outputs: list[str]
@@ -172,14 +188,20 @@ class Report:
     warnings: list[str] = field(default_factory=list)
     pipelines: list[PipelineReport] = field(default_factory=list)
     schema_version: str = REPORT_SCHEMA_VERSION
-    created: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
-    )
+    # Local time of the machine that wrote the report, with its UTC offset.
+    created: str = field(default_factory=_now)
 
     @property
     def blocking(self) -> bool:
         """Return True if any bundle has a failed tier."""
         return any(b.blocking for b in self.pipelines)
+
+    def all_findings(self) -> Iterator[tuple[PipelineReport, Finding]]:
+        """Yield each finding with its pipeline, pipeline by pipeline."""
+        for pipeline in self.pipelines:
+            for result in pipeline.tiers.values():
+                for finding in result.findings:
+                    yield pipeline, finding
 
     def to_dict(self) -> dict[str, Any]:
         """Return the report as plain JSON values."""

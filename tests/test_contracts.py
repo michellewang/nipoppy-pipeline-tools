@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from helpers import git
 from pydantic import ValidationError
 
 from nipoppy_pipeline_tools.bundle import (
@@ -39,6 +40,7 @@ from nipoppy_pipeline_tools.findings import (
 )
 from nipoppy_pipeline_tools.images import is_allowed, normalize_image
 from nipoppy_pipeline_tools.schemas import ZenodoIdEntry, ZenodoIds
+from nipoppy_pipeline_tools.schemas.versioning import require_major_version
 from nipoppy_pipeline_tools.tiers import base, runner
 from nipoppy_pipeline_tools.tiers.base import CheckContext, SkipTier, register_check
 from nipoppy_pipeline_tools.tiers.runner import TIER_MODULES, apply_policy, run_tier
@@ -194,6 +196,19 @@ class TestPolicy:
     def test_check_ids_start_with_their_tier(self):
         for check_id, (tier, _, _) in CHECK_CATALOG.items():
             assert check_id.startswith(f"{tier.value}/"), check_id
+
+    def test_readme_lists_every_check(self):
+        """The README's table of check ids matches the catalog."""
+        readme = Path(__file__).parents[1] / "README.md"
+        rows = {}
+        for line in readme.read_text().splitlines():
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if len(cells) >= 3 and cells[1].startswith("`") and "/" in cells[1]:
+                rows[cells[1].strip("`")] = (cells[0], cells[2])
+        assert rows == {
+            check_id: (tier.value, severity.value)
+            for check_id, (tier, severity, _) in CHECK_CATALOG.items()
+        }
 
 
 def make_report(bundle, tmp_path) -> Report:
@@ -540,6 +555,30 @@ class TestCli:
         monkeypatch.chdir(tmp_path)
         assert invoke("--repo-root", tmp_path, *args).exit_code == 2
 
+    @pytest.mark.parametrize(
+        "command", [["request-inclusion", "1"], ["e2e-inputs", BUNDLE_PATH]]
+    )
+    def test_missing_config_dir_exits_2(self, bundle, tmp_path, command):
+        token = tmp_path / "token"
+        token.write_text("secret")
+        result = CliRunner().invoke(
+            main,
+            [
+                *command,
+                "--repo-root",
+                str(tmp_path),
+                "--config-dir",
+                str(tmp_path / "missing"),
+                *(
+                    ["--zenodo-token-file", str(token)]
+                    if command[0] != "e2e-inputs"
+                    else []
+                ),
+            ],
+        )
+        assert result.exit_code == 2
+        assert "missing" in result.output
+
     def test_cli_invalid_config_exits_2(self, bundle, tmp_path):
         (tmp_path / ".nipoppy-pipeline-tools").mkdir()
         (tmp_path / ".nipoppy-pipeline-tools" / "policy.yml").write_text(
@@ -567,13 +606,50 @@ class TestCli:
             == 2
         )
 
+    def test_cli_github_annotations(self, bundle, tmp_path, registry):
+        register_check("static/nipoppy/config")(
+            lambda b, c: [Finding("static/nipoppy/config", "bad", file="config.json")]
+        )
+        register_check("static/convention/no-bind-flag")(
+            lambda b, c: [
+                Finding(
+                    "static/convention/no-bind-flag",
+                    "a, b",
+                    severity=Severity.WARNING,
+                )
+            ]
+        )
+        path = "pipelines/processing/tool-1.0.0/config.json"
+        plain = invoke("--repo-root", tmp_path, "--tiers", "static")
+        assert plain.exit_code == 1 and "::error" not in plain.output
+        result = invoke(
+            "--repo-root", tmp_path, "--tiers", "static", "--github-annotations"
+        )
+        assert result.exit_code == 1
+        lines = result.output.splitlines()
+        assert any(
+            line.startswith(f"::error file={path},title=static/nipoppy/config::")
+            for line in lines
+        )
+        # Without a file, the annotation points at config.json.
+        assert any(
+            line.startswith(f"::warning file={path},title=static/convention/")
+            and line.endswith("a, b")
+            for line in lines
+        )
+
     def test_cli_report_has_git_fields_and_work_dir(self, bundle, tmp_path, registry):
+        git(tmp_path, "init", "-q")
+        git(tmp_path, "add", ".")
+        git(tmp_path, "commit", "-q", "-m", "init")
+        (tmp_path / ".git" / "info" / "exclude").write_text("report.json\nwork/\n")
         report = tmp_path / "report.json"
         work = tmp_path / "work"
         result = invoke("--repo-root", tmp_path, "--work-dir", work, "--report", report)
         assert result.exit_code == 0, result.output
         loaded = Report.read_json(report)
-        assert loaded.git_dirty is None or isinstance(loaded.git_dirty, bool)
+        assert loaded.git_commit == git(tmp_path, "rev-parse", "HEAD").strip()
+        assert loaded.git_dirty is False
         # One pipeline uses the work directory itself.
         assert work.is_dir() and list(work.iterdir()) == []
 
@@ -671,3 +747,24 @@ class TestBundles:
         )
         found = discover_bundles(tmp_path, ["pipelines/*/*"])
         assert [b.pipeline_version for b in found] == ["1.0.0"]
+
+
+class TestRequireMajorVersion:
+    @pytest.mark.parametrize("version", ["1.0", "1.7", "1", 1])
+    def test_same_major_version(self, version):
+        data = {"schema_version": version}
+        assert require_major_version(data, "1.0", "The file") is data
+
+    @pytest.mark.parametrize(
+        ("data", "message"),
+        [
+            ({"schema_version": "2.0"}, "schema_version '2.0'; .* reads 1.x"),
+            ({"schema_version": "10.0"}, "reads 1.x"),
+            ({}, "The file has no schema_version"),
+            (["schema_version"], "The file has no schema_version"),
+            (None, "The file has no schema_version"),
+        ],
+    )
+    def test_refused(self, data, message):
+        with pytest.raises(ValueError, match=message):
+            require_major_version(data, "1.0", "The file")

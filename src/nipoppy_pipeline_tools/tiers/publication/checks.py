@@ -8,8 +8,6 @@ an unreachable Zenodo is a blocking finding, not a skip.
 
 from __future__ import annotations
 
-import subprocess
-
 import httpx
 from nipoppy.zenodo_api import ZenodoAPIError
 
@@ -19,6 +17,7 @@ from nipoppy_pipeline_tools.findings import (
     PipelineReport,
     TierStatus,
 )
+from nipoppy_pipeline_tools.git import GitError, git
 from nipoppy_pipeline_tools.schemas.zenodo_ids import ZENODO_IDS_FILENAME, ZenodoIds
 from nipoppy_pipeline_tools.tiers.base import CheckContext, register_check
 from nipoppy_pipeline_tools.zenodo import ZenodoClient
@@ -119,9 +118,8 @@ def check_latest_base(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
     if found is None:
         return []
     concept_id, entry = found
-    zenodo = ctx.zenodo or ZenodoClient()
     try:
-        latest = zenodo.get_latest_version_id(entry.record_id)
+        latest = _latest_version_id(ctx, entry.record_id)
     except (ZenodoAPIError, httpx.HTTPError, ValueError, KeyError) as error:
         return [
             Finding(
@@ -143,6 +141,17 @@ def check_latest_base(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
     return []
 
 
+def _latest_version_id(ctx: CheckContext, record_id: str) -> str:
+    """Return the latest version of ``record_id``, closing a client made here."""
+    if ctx.zenodo is not None:
+        return ctx.zenodo.get_latest_version_id(record_id)
+    zenodo = ZenodoClient()
+    try:
+        return zenodo.get_latest_version_id(record_id)
+    finally:
+        zenodo.close()
+
+
 @register_check("publication/clean-tree")
 def check_clean_tree(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
     """Report uncommitted changes in the bundle, or HEAD not on the default branch."""
@@ -150,9 +159,11 @@ def check_clean_tree(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
     if not ctx.require_clean_tree:
         return []
     try:
-        branch = _git(ctx, "rev-parse", "--abbrev-ref", "HEAD")
-        changes = _git(ctx, "status", "--porcelain", "--", str(bundle.path.resolve()))
-    except (OSError, subprocess.CalledProcessError) as error:
+        branch = git(ctx.repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+        changes = git(
+            ctx.repo_root, "status", "--porcelain", "--", str(bundle.path.resolve())
+        )
+    except GitError as error:
         return [Finding(check_id, f"Can't read the git state: {error}")]
     findings = []
     if branch != ctx.default_branch:
@@ -171,13 +182,3 @@ def check_clean_tree(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
             )
         )
     return findings
-
-
-def _git(ctx: CheckContext, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(ctx.repo_root), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return result.stdout.strip()

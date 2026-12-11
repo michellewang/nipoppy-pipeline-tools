@@ -28,9 +28,9 @@ action=${words[0]:-}
 # Log the action with exit code RC (default: the last command's).
 # shellcheck disable=SC2329  # called by the EXIT trap
 audit() {
-    local rc=${1:-$?}
+    local rc=${1:-$?} client=${SSH_CONNECTION:-local}
     mkdir -p -- "${AUDIT_LOG%/*}"
-    printf '%s %s %s exit=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${SSH_CONNECTION%% *}" \
+    printf '%s %s %s exit=%s\n' "$(date -Iseconds)" "${client%% *}" \
         "${words[*]:0:2}" "$rc" >>"$AUDIT_LOG" 2>/dev/null || true
 }
 trap audit EXIT
@@ -63,9 +63,9 @@ do_stage() {
     valid_pipeline "${pipelines[0]}" || die "invalid pipeline: ${pipelines[0]}"
 
     mkdir -p -- "$JOBS_ROOT"
-    find "$JOBS_ROOT" -mindepth 1 -maxdepth 1 -name 'job.*' -mtime +"$JOB_MAX_AGE_DAYS" \
+    find "$JOBS_ROOT" -mindepth 1 -maxdepth 1 -name 'job-*' -mtime +"$JOB_MAX_AGE_DAYS" \
         -exec rm -rf -- {} + 2>/dev/null || true
-    job=$(mktemp -d "$JOBS_ROOT/job.$(date +%Y%m%d_%H%M)-$(job_label "${pipelines[0]}").XXXXXXXXXX")
+    job=$(mktemp -d "$JOBS_ROOT/job-$(date +%Y%m%d_%H%M)-$(job_label "${pipelines[0]}")-XXXXXXXXXX")
     trap 'rc=$?; rm -rf -- "$job"; audit "$rc"' EXIT
     local limit=$((MAX_INPUT_MB * 1024 * 1024))
     head -c "$((limit + 1))" >"$job/input.tar"
@@ -82,10 +82,27 @@ do_stage() {
     printf '%s\n' "${job##*/}"
 }
 
+# Take the job's lock on fd 9 with flock options, e.g. -n to fail at once if
+# it is held. Prefetch holds it, and so does what it starts, so that cancel
+# doesn't delete the job under them.
+lock_job() {
+    exec 9>>"$job/.lock"
+    flock "$@" 9
+}
+
 do_prefetch() {
     job_arg
+    lock_job -n || die "job $job_id is already being prefetched"
     [[ ! -e $job/prefetched && -z $(slurm_id) ]] || die "job $job_id was already prefetched"
-    "$PC_LIB/prefetch.sh" "$job"
+    # Killing the ssh client doesn't always stop this, so a cancel that came
+    # meanwhile only marks the job, and the job is deleted here.
+    local rc=0
+    "$PC_LIB/prefetch.sh" "$job" || rc=$?
+    if [[ -e $job/cancelled ]]; then
+        rm -rf -- "$job"
+        die "job $job_id was cancelled"
+    fi
+    ((rc == 0)) || exit "$rc"
     : >"$job/prefetched"
 }
 
@@ -170,8 +187,11 @@ do_cancel() {
     if [[ -n $id ]]; then
         scancel "$id"
         log "cancelled Slurm job $id"
-    else
+    elif lock_job -n; then
         rm -rf -- "$job"
+    else
+        : >"$job/cancelled"
+        log "job $job_id is being prefetched; it is deleted when that ends"
     fi
 }
 

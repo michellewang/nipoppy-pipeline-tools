@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -11,6 +10,8 @@ from nipoppy.env import PipelineTypeEnum
 from nipoppy.layout import DatasetLayout
 from nipoppy.utils.utils import load_json
 from packaging.version import InvalidVersion, Version
+
+from nipoppy_pipeline_tools.git import tracked_files
 
 CONFIG_FILENAME = DatasetLayout.fname_pipeline_config
 
@@ -23,6 +24,11 @@ class Bundle:
     pipeline_type: PipelineTypeEnum | None
     pipeline_name: str
     pipeline_version: str
+
+    @property
+    def pipeline_type_value(self) -> str | None:
+        """Return the pipeline type as text, e.g. "processing", or None if unknown."""
+        return self.pipeline_type.value if self.pipeline_type else None
 
     @classmethod
     def from_dir(cls, path: str | Path) -> Bundle:
@@ -59,10 +65,18 @@ def relative_path(path: str | Path, repo_root: str | Path) -> str:
 
     Raises ValueError if ``path`` is outside ``repo_root``.
     """
+    relative = path_in_repo(path, repo_root)
+    if relative is None:
+        raise ValueError(f"{path} is outside the repo root {repo_root}")
+    return relative
+
+
+def path_in_repo(path: str | Path, repo_root: str | Path) -> str | None:
+    """Return ``path`` relative to ``repo_root`` in POSIX form, or None if outside."""
     try:
         relative = Path(path).resolve().relative_to(Path(repo_root).resolve())
     except ValueError:
-        raise ValueError(f"{path} is outside the repo root {repo_root}") from None
+        return None
     return PurePosixPath(relative).as_posix()
 
 
@@ -73,7 +87,7 @@ def discover_bundles(repo_root: str | Path, globs: list[str]) -> list[Bundle]:
     repo, bundles whose ``config.json`` isn't tracked are left out.
     """
     repo_root = Path(repo_root)
-    tracked = _tracked_files(repo_root)
+    tracked = tracked_files(repo_root)
     paths = {
         p
         for pattern in globs
@@ -150,26 +164,3 @@ def _previous_version(bundle: Bundle, bundles: list[Bundle]) -> Bundle | None:
 
 def _string(value: object) -> str:
     return value if isinstance(value, str) else ""
-
-
-def _tracked_files(repo_root: Path) -> set[Path] | None:
-    """Return the resolved paths of git-tracked files, or None outside a git repo."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z", "--full-name"],
-            capture_output=True,
-            check=True,
-        )
-        top = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return {
-        (Path(top) / name).resolve()
-        for name in result.stdout.decode().split("\0")
-        if name
-    }

@@ -27,7 +27,7 @@ on:
         type: string
         default: https://raw.githubusercontent.com/nipoppy/pipeline-store-mirror/main
       zenodo-ids:
-        description: "Path of zenodo_ids.json relative to the repo root. Default: zenodo_ids.json."
+        description: "Path of zenodo_ids.json relative to the repo root (the workflow runs from it). Default: zenodo_ids.json."
         type: string
         default: zenodo_ids.json
       branch:
@@ -53,6 +53,10 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Runs force-push the same branch, so they wait for each other.
+    concurrency:
+      group: pipeline-tools-pull-${{ github.repository }}-${{ inputs.branch }}
+      cancel-in-progress: false
     steps:
       - name: Check inputs
         env:
@@ -130,6 +134,8 @@ jobs:
           BASE: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Scheduled runs have no repository in their event.
+          [[ -n $BASE ]] || BASE=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
           if [[ -z $(git status --porcelain) ]]; then
             echo "Nothing to sync."
             exit 0
@@ -153,9 +159,8 @@ jobs:
           if [[ -n $number ]]; then
             gh pr edit "$number" --repo "$REPO" --body-file "$SUMMARY"
           else
-            gh pr create --repo "$REPO" --head "$BRANCH" --base "$BASE" \
-              --title "[MAINT] Update zenodo_ids.json" --body-file "$SUMMARY"
-            number=$(gh pr list --repo "$REPO" --head "$BRANCH" --base "$BASE" \
-              --state open --json number --jq '.[0].number')
+            url=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$BASE" \
+              --title "[MAINT] Pull pipeline updates from the mirror" --body-file "$SUMMARY")
+            number=${url##*/}
           fi
           gh pr merge "$number" --repo "$REPO" --auto --squash

@@ -1,11 +1,11 @@
 """Tests for the Markdown report and the --markdown and --changed-since options."""
 
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from helpers import git
 
 from nipoppy_pipeline_tools.cli import main
 from nipoppy_pipeline_tools.findings import (
@@ -104,6 +104,15 @@ class TestRenderMarkdown:
         assert f"{BUNDLE}/config.json" in text
         assert "static/convention/y" not in text
 
+    def test_info_findings_arent_warnings(self):
+        info = Finding("simulation/command-diff", "changed", severity=Severity.INFO)
+        bundle = make_bundle_report(
+            simulation=tier_result(Tier.SIMULATION, TierStatus.PASSED, [info])
+        )
+        text = make_report([bundle]).to_markdown()
+        assert "### Warnings" not in text
+        assert "simulation/command-diff" not in text
+
     def test_first_line_is_escaped_and_rest_fenced(self):
         message = "a <b>\n<script>\nc"
         bundle = make_bundle_report(
@@ -120,14 +129,19 @@ class TestRenderMarkdown:
             simulation=tier_result(
                 Tier.SIMULATION,
                 TierStatus.PASSED,
-                extras={"command_diff": {"run": "+--flag\n~--x ```"}},
+                extras={
+                    "reference_path": "pipelines/processing/tool-0.9.0",
+                    "command_diff": {"run": "+--flag\n~--x ```"},
+                },
             ),
             **{
                 "end-to-end": tier_result(
                     Tier.END_TO_END,
                     TierStatus.PASSED,
                     extras={
-                        "dataset": "openneuro:ds1@1",
+                        "dataset": "openneuro:ds000114@1.0.2",
+                        "image": "docker://nipreps/mriqc:24.0.2",
+                        "image_digest": f"docker.io/nipreps/mriqc@sha256:{'a' * 64}",
                         "steps": {"run": {"exit_code": 0, "runtime_seconds": 12.5}},
                     },
                 )
@@ -137,10 +151,51 @@ class TestRenderMarkdown:
         assert "<details>" not in text
         assert "### Report summary" in text
         assert text.count(f"#### `{BUNDLE}`") == 1
+        assert "Command diff against `pipelines/processing/tool-0.9.0`:" in text
         assert "+--flag" in text
         assert "````diff" in text  # fence longer than the backticks inside
         assert "| `run` | 0 | 12.5 | - |" in text
-        assert "openneuro:ds1@1" in text
+        assert (
+            "- dataset: [`openneuro:ds000114@1.0.2`]"
+            "(https://openneuro.org/datasets/ds000114/versions/1.0.2)"
+        ) in text
+        assert (
+            "(https://hub.docker.com/layers/nipreps/mriqc/24.0.2/images/sha256-"
+            + "a" * 64
+            + ")"
+        ) in text
+
+    @pytest.mark.parametrize(
+        ("image", "digest", "url"),
+        [
+            # No tag: the repository page.
+            (None, "docker.io/nipreps/mriqc", "https://hub.docker.com/r/nipreps/mriqc"),
+            (None, "docker.io/library/ubuntu", "https://hub.docker.com/_/ubuntu"),
+            # A tag of another repository isn't used.
+            (
+                "docker://nipreps/fmriprep:1",
+                "docker.io/nipreps/mriqc",
+                "https://hub.docker.com/r/nipreps/mriqc",
+            ),
+            # Other registries aren't linked.
+            ("docker://ghcr.io/org/tool:1", "ghcr.io/org/tool", None),
+        ],
+    )
+    def test_image_digest_link(self, image, digest, url):
+        extras = {
+            "image_digest": f"{digest}@sha256:{'b' * 64}",
+            "steps": {"run": {"exit_code": 0}},
+        }
+        if image:
+            extras["image"] = image
+        result = tier_result(Tier.END_TO_END, TierStatus.PASSED, extras=extras)
+        bundle = make_bundle_report(**{"end-to-end": result})
+        text = make_report([bundle]).to_markdown()
+        if url:
+            assert f"]({url})" in text
+        else:
+            assert "](https://hub.docker.com" not in text
+            assert f"- image_digest: `{digest}@sha256:" in text
 
     def test_truncation_keeps_head_and_stays_under_limit(self):
         findings = [finding(message="m" * 400, file=f"f{i}") for i in range(500)]
@@ -168,23 +223,6 @@ class TestRenderMarkdown:
             static=tier_result(Tier.STATIC, TierStatus.FAILED, [finding()])
         )
         assert len(render_markdown(make_report([bundle]), max_chars=300)) <= 301
-
-
-def git(repo: Path, *args: str) -> None:
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@x.org",
-            *args,
-        ],
-        check=True,
-        capture_output=True,
-    )
 
 
 @pytest.fixture(autouse=True)

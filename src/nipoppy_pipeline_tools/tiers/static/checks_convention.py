@@ -15,7 +15,7 @@ from nipoppy_pipeline_tools.tiers.static.pipeline_files import (
     DPATH_PIPELINES,
     STEP_FILE_FIELDS,
     install_dir,
-    load_config,
+    load_pipeline_config,
     read_json_files,
     step_files,
     store_path,
@@ -27,12 +27,14 @@ LEGACY_PLACEHOLDERS = ("[[NIPOPPY_CONTAINER_COMMAND]]", "[[NIPOPPY_FPATH_CONTAIN
 SCRIPT_COMMAND = re.compile(r"\S*python[0-9.]*\s+\[SCRIPT_PATH\]")
 # A path in the pipeline store, up to the next space or quote.
 STORE_PATH = re.compile(re.escape(DPATH_PIPELINES) + r"[^\s\"']*")
+# The --bind flag on its own or with =value, not e.g. --binding.
+BIND_FLAG = re.compile(r"--bind(?![\w-])")
 # Files a bundle may have without config.json referring to them.
 DOCUMENTATION_FILES = frozenset({"zenodo.json", "README.md", "CHANGELOG.md"})
 
 
 def _descriptors(bundle: Bundle):
-    return read_json_files(bundle, load_config(bundle), "DESCRIPTOR_FILE")
+    return read_json_files(bundle, load_pipeline_config(bundle), "DESCRIPTOR_FILE")
 
 
 @register_check("static/convention/legacy-placeholders")
@@ -112,7 +114,8 @@ def check_no_custom_nipoppy(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
 @register_check("static/convention/no-bind-flag")
 def check_no_bind_flag(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
     """Report ``--bind`` in ``config.json``."""
-    if "--bind" not in (bundle.path / CONFIG_FILENAME).read_text():
+    load_pipeline_config(bundle)  # SkipCheck if it can't be loaded
+    if not BIND_FLAG.search((bundle.path / CONFIG_FILENAME).read_text()):
         return []
     return [
         Finding(
@@ -129,7 +132,7 @@ def check_update_status(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
 
     Pipelines without a participant_session step can't set UPDATE_STATUS and pass.
     """
-    config = load_config(bundle)
+    config = load_pipeline_config(bundle)
     if config.PIPELINE_TYPE != PipelineTypeEnum.BIDSIFICATION or not any(
         step.ANALYSIS_LEVEL == AnalysisLevelType.participant_session
         for step in config.STEPS
@@ -154,7 +157,7 @@ def check_script_exists(bundle: Bundle, ctx: CheckContext) -> list[Finding]:
     The script may be in this bundle or another bundle of ``ctx.bundles``. An
     invocation without ``script_path`` passes if the pipeline has a container.
     """
-    config = load_config(bundle)
+    config = load_pipeline_config(bundle)
     if config.PIPELINE_TYPE != PipelineTypeEnum.EXTRACTION:
         return []
     bundle_dirs = {install_dir(b): b.path for b in ctx.bundles}
@@ -202,7 +205,7 @@ def check_unreferenced_files(bundle: Bundle, ctx: CheckContext) -> list[Finding]
     ``[[NIPOPPY_DPATH_PIPELINES]]`` path to this bundle in ``config.json`` or a
     step file. Documentation files are always allowed.
     """
-    config = load_config(bundle)
+    config = load_pipeline_config(bundle)
     referenced = {CONFIG_FILENAME} | DOCUMENTATION_FILES
     texts = [config.model_dump_json()]
     for field in STEP_FILE_FIELDS:

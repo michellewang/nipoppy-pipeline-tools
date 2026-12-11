@@ -6,6 +6,9 @@ import warnings
 from pathlib import Path
 
 import pytest
+import yaml
+from helpers import DATA
+from packaging.version import Version
 
 from nipoppy_pipeline_tools.bundle import Bundle
 from nipoppy_pipeline_tools.catalog import CHECK_CATALOG
@@ -16,7 +19,7 @@ from nipoppy_pipeline_tools.tiers.base import REGISTRY, CheckContext
 from nipoppy_pipeline_tools.tiers.compatibility import checks as compat_checks
 from nipoppy_pipeline_tools.tiers.runner import run_tier
 
-DATA = Path(__file__).parent / "data" / "simulation" / "tool-1.0.0"
+TOOL_DATA = DATA / "tool-1.0.0"
 
 COMPAT_IDS = {i for i, (t, _, _) in CHECK_CATALOG.items() if t == Tier.COMPATIBILITY}
 
@@ -24,7 +27,7 @@ COMPAT_IDS = {i for i, (t, _, _) in CHECK_CATALOG.items() if t == Tier.COMPATIBI
 def make_bundle(tmp_path: Path, name: str = "tool-1.0.0", extra_files=()) -> Bundle:
     path = tmp_path / "pipelines" / "processing" / name
     path.mkdir(parents=True)
-    for source in DATA.iterdir():
+    for source in TOOL_DATA.iterdir():
         (path / source.name).write_bytes(source.read_bytes())
     for extra in extra_files:
         (path / extra).write_text("{}")
@@ -128,7 +131,11 @@ class TestDeprecatedFields:
         ]
 
     def test_shipped_rules_are_valid(self):
-        compat_checks.load_rules()
+        # A misspelled "rules" key would load as no rules at all.
+        data = yaml.safe_load(compat_checks.RULES_PATH.read_text())
+        assert set(data) == {"rules"}
+        for rule in compat_checks.load_rules():
+            Version(rule.removed_in)
 
     def test_no_hit(self, tmp_path, monkeypatch):
         rule = dict(kind="config_field", name="GONE", removed_in="1.0", message="m")

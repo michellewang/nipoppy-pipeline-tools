@@ -14,14 +14,13 @@ infra=$(cd "${BASH_SOURCE[0]%/*}/.." && pwd)
 source "$infra/scripts/common.sh"
 require_user root
 
-VOLUME_MOUNT=/srv/nipoppy-pipelines-e2e-runner
 LICENSES_SRC=$VOLUME_MOUNT/licenses
 
 volume="" license=""
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --volume) volume=$2; shift 2 ;;
-        --freesurfer-license) license=$2; shift 2 ;;
+        --volume) need_value "$@"; volume=$2; shift 2 ;;
+        --freesurfer-license) need_value "$@"; license=$2; shift 2 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
@@ -70,22 +69,7 @@ APT::Periodic::Unattended-Upgrade "1";
 EOF
 
 # --- uv -------------------------------------------------------------------------
-asset=uv-x86_64-unknown-linux-gnu
-if [[ -n $UV_VERSION ]]; then
-    uv_url=https://github.com/astral-sh/uv/releases/download/$UV_VERSION/$asset.tar.gz
-else
-    uv_url=https://github.com/astral-sh/uv/releases/latest/download/$asset.tar.gz
-fi
-if ! command -v uv >/dev/null || { [[ -n $UV_VERSION ]] && [[ $(uv --version) != "uv $UV_VERSION"* ]]; }; then
-    log "installing uv from $uv_url"
-    tmp=$(mktemp -d)
-    curl -fsSL -o "$tmp/$asset.tar.gz" "$uv_url"
-    curl -fsSL -o "$tmp/$asset.tar.gz.sha256" "$uv_url.sha256"
-    (cd "$tmp" && sha256sum -c "$asset.tar.gz.sha256")
-    tar -C "$tmp" -xzf "$tmp/$asset.tar.gz"
-    install -m 0755 "$tmp/$asset/uv" "$tmp/$asset/uvx" /usr/local/bin/
-    rm -rf -- "$tmp"
-fi
+install_uv /usr/local/bin 0755
 
 # --- Volume -----------------------------------------------------------------------
 install -d -m 0755 "$VOLUME_MOUNT"
@@ -189,12 +173,22 @@ visudo -cqf "$tmp" || die "generated sudoers file is invalid"
 install -m 0440 -o root -g root "$tmp" /etc/sudoers.d/pipeline-tools
 rm -f -- "$tmp"
 
+# The weekly TemplateFlow refresh fetches what TEMPLATEFLOW_PREFETCH names.
+if [[ $TEMPLATEFLOW_PREFETCH == all ]]; then
+    templateflow_cmd="$PC_LIB/cache-fetch.sh templateflow-all"
+elif [[ -n ${TEMPLATEFLOW_PREFETCH// /} ]]; then
+    [[ $TEMPLATEFLOW_PREFETCH =~ ^[A-Za-z0-9_\ -]+$ ]] || die "invalid TEMPLATEFLOW_PREFETCH: $TEMPLATEFLOW_PREFETCH"
+    read -r -a templates <<<"$TEMPLATEFLOW_PREFETCH"
+    templateflow_cmd="for t in ${templates[*]}; do $PC_LIB/cache-fetch.sh templateflow \$t; done"
+else
+    templateflow_cmd=""
+fi
 cat >/etc/cron.d/pipeline-tools <<EOF
 # Managed by pipeline-tools infra/provision/setup-host.sh.
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 30 3 * * * root $PC_LIB/prune-caches.sh 2>&1 | systemd-cat -t pipeline-tools-prune
-0 4 * * 0 $CACHE_USER $PC_LIB/cache-fetch.sh templateflow-all 2>&1 | systemd-cat -t pipeline-tools-templateflow
+${templateflow_cmd:+0 4 * * 0 $CACHE_USER ($templateflow_cmd) 2>&1 | systemd-cat -t pipeline-tools-templateflow}
 EOF
 chmod 0644 /etc/cron.d/pipeline-tools
 
@@ -223,7 +217,7 @@ fi
 
 # --- TemplateFlow prefetch --------------------------------------------------------
 if [[ $TEMPLATEFLOW_PREFETCH == all ]]; then
-    log "fetching all TemplateFlow templates (about 12 GB)"
+    log "fetching all TemplateFlow templates (about 15 GB)"
     sudo -n -u "$CACHE_USER" "$PC_LIB/cache-fetch.sh" templateflow-all >/dev/null ||
         log "warning: couldn't fetch all TemplateFlow templates"
 else

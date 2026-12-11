@@ -6,9 +6,10 @@
 
 # --- Defaults (override in /etc/pipeline-tools/host.conf) -------------------
 PC_LIB=/usr/local/lib/pipeline-tools
-CACHE_ROOT=/srv/nipoppy-pipelines-e2e-runner/cache      # writable by e2e-cache only
-JOBS_ROOT=/srv/nipoppy-pipelines-e2e-runner/jobs        # per-job directories, owned by e2e-job
-RUNNERS_ROOT=/srv/nipoppy-pipelines-e2e-runner/runners  # one directory per runner registration
+VOLUME_MOUNT=/srv/nipoppy-pipelines-e2e-runner  # the data volume
+CACHE_ROOT=$VOLUME_MOUNT/cache      # writable by e2e-cache only
+JOBS_ROOT=$VOLUME_MOUNT/jobs        # per-job directories, owned by e2e-job
+RUNNERS_ROOT=$VOLUME_MOUNT/runners  # one directory per runner registration
 MOUNT_ROOT=/opt/pipeline-tools            # read-only bind mounts of CACHE_ROOT/*
 LOCK_DIR=/run/lock/pipeline-tools
 JOB_USER=e2e-job
@@ -18,18 +19,14 @@ CONTAINERS_MAX_GB=100
 DATA_MAX_GB=40
 MIN_FREE_GB=25
 JOB_MEMORY_RESERVE_GB=4
-LOG_MAX_MB=20
-PIPELINE_TOOLS_PACKAGE=nipoppy-pipeline-tools
-PIPELINE_TOOLS_GIT_URL=https://github.com/nipoppy/pipeline-tools.git
-TOOLS_REQUIREMENTS="openneuro-py templateflow"
 TEMPLATEFLOW_PREFETCH="all"
-UV_VERSION=""
 ALLOWED_WORKFLOWS=""
 E2E_BACKEND=local                         # local: run on this host; slurm: on a cluster
 SLURM_HOST=""                             # the cluster's robot node
 SLURM_USER=""                             # the cluster account
 SLURM_POLL_SECONDS=60
 
+# lib.sh adds the defaults shared with the cluster.
 # shellcheck source=lib.sh
 source "${BASH_SOURCE[0]%/*}/lib.sh"
 
@@ -50,9 +47,13 @@ LICENSE_FILE=$MOUNT_ROOT/licenses/freesurfer.txt
 # True if some process holds the end-to-end lock. Reads /proc/locks, so it
 # works for users that can't open the lock file.
 e2e_lock_is_held() {
-    local inode
-    inode=$(stat -c %i "$LOCK_FILE" 2>/dev/null) || return 1
-    grep -Eq "FLOCK .*:${inode} " /proc/locks
+    local dev inode id
+    read -r dev inode < <(stat -c '%d %i' "$LOCK_FILE" 2>/dev/null) || return 1
+    # /proc/locks names the file MAJOR:MINOR:INODE, with the device in hex.
+    printf -v id '%02x:%02x:%s' \
+        $((((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfff))) \
+        $(((dev & 0xff) | ((dev >> 12) & ~0xff))) "$inode"
+    grep -q " FLOCK .* $id " /proc/locks
 }
 
 # Kill every process of the current user except this shell and its ancestors.

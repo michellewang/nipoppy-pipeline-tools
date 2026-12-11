@@ -9,9 +9,11 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from helpers import DATA, by_id
 from nipoppy.layout import DatasetLayout
 from pydantic import ValidationError
 
+from nipoppy_pipeline_tools import registry
 from nipoppy_pipeline_tools.bundle import Bundle
 from nipoppy_pipeline_tools.catalog import CHECK_CATALOG, SAFETY_CHECK_IDS
 from nipoppy_pipeline_tools.cli import main
@@ -23,10 +25,7 @@ from nipoppy_pipeline_tools.tiers.end_to_end import checks as e2e_checks
 from nipoppy_pipeline_tools.tiers.end_to_end import inputs as e2e_inputs
 from nipoppy_pipeline_tools.tiers.end_to_end import run as e2e_run
 from nipoppy_pipeline_tools.tiers.runner import run_tier
-from nipoppy_pipeline_tools.tiers.simulation import registry
 
-DATA = Path(__file__).parent / "data" / "simulation"
-TOOL_PATH = "pipelines/processing/tool-1.0.0"
 DIGEST = "docker.io/example/tool@sha256:" + "a" * 64
 E2E_IDS = {i for i, (t, _, _) in CHECK_CATALOG.items() if t == Tier.END_TO_END}
 
@@ -186,10 +185,6 @@ def repo(tmp_path) -> Path:
 def calls(fake_root: Path) -> list[dict]:
     lines = (fake_root / "calls.jsonl").read_text().splitlines()
     return [json.loads(line) for line in lines]
-
-
-def by_id(result, check_id):
-    return [f for f in result.findings if f.check_id == check_id]
 
 
 def run(tmp_path, repo, **options):
@@ -401,6 +396,20 @@ class TestFailures:
         [finding] = by_id(result, "end-to-end/simulate-all")
         assert "Couldn't fetch" in finding.message
         assert result.status == TierStatus.FAILED
+
+    def test_unexpected_error_is_reported_once(
+        self, tmp_path, repo, fake_root, monkeypatch
+    ):
+        def crash(*args, **kwargs):
+            raise RuntimeError("no nipoppy")
+
+        monkeypatch.setattr(e2e_run, "run_logged", crash)
+        result = run(tmp_path, repo)
+        assert result.status == TierStatus.FAILED
+        [finding] = by_id(result, "end-to-end/simulate-all")
+        assert "no nipoppy" in finding.message and finding.blocking
+        assert "end-to-end/run" in result.skipped_checks
+        assert "end-to-end/tracker" in result.skipped_checks
 
 
 class TestTracker:
@@ -727,6 +736,11 @@ class TestJobResources:
         slurm, source = e2e_inputs.job_resources(bundle.path, None, FALLBACK)
         assert slurm.time_minutes == 60 + 720
         assert source["time"] == "hpc.json, setup.yml"
+
+    def test_partial_defaults_keep_built_in_values(self):
+        setup = Setup.model_validate({"e2e_defaults": {"slurm": {"cpus": 4}}})
+        slurm = setup.e2e_defaults.slurm
+        assert (slurm.mem, slurm.cpus, slurm.time) == ("64G", 4, "12:00:00")
 
 
 class TestInputsFile:

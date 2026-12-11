@@ -11,21 +11,22 @@
 # The registration token is read from stdin (prompted on a terminal). It is
 # never written to disk or passed on a command line.
 set -euo pipefail
+# The checkout's copy, which setup-host.sh installed.
 # shellcheck source=../scripts/common.sh
-source /usr/local/lib/pipeline-tools/common.sh
+source "${BASH_SOURCE[0]%/*}/../scripts/common.sh"
 require_user root
 
 url="" name="" user="" version="" sha256="" group=e2e labels=e2e refresh=""
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --url) url=$2; shift 2 ;;
-        --name) name=$2; shift 2 ;;
-        --user) user=$2; shift 2 ;;
-        --runner-version) version=$2; shift 2 ;;
-        --runner-sha256) sha256=$2; shift 2 ;;
-        --runner-group) group=$2; shift 2 ;;
-        --labels) labels=$2; shift 2 ;;
-        --refresh) refresh=$2; shift 2 ;;
+        --url) need_value "$@"; url=$2; shift 2 ;;
+        --name) need_value "$@"; name=$2; shift 2 ;;
+        --user) need_value "$@"; user=$2; shift 2 ;;
+        --runner-version) need_value "$@"; version=$2; shift 2 ;;
+        --runner-sha256) need_value "$@"; sha256=$2; shift 2 ;;
+        --runner-group) need_value "$@"; group=$2; shift 2 ;;
+        --labels) need_value "$@"; labels=$2; shift 2 ;;
+        --refresh) need_value "$@"; refresh=$2; shift 2 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
@@ -63,7 +64,7 @@ configure_service() {
     cat >"/etc/systemd/system/$unit.d/pipeline-tools.conf" <<EOF
 # Managed by pipeline-tools infra/provision/install-runner.sh.
 [Unit]
-RequiresMountsFor=/srv/nipoppy-pipelines-e2e-runner /opt/pipeline-tools/licenses /opt/pipeline-tools/templateflow /opt/pipeline-tools/data /opt/pipeline-tools/containers
+RequiresMountsFor=$VOLUME_MOUNT $MOUNT_ROOT/licenses $MOUNT_ROOT/templateflow $MOUNT_ROOT/data $MOUNT_ROOT/containers
 
 [Service]
 Restart=always

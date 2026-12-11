@@ -14,10 +14,18 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    field_validator,
+)
 
-from nipoppy_pipeline_tools.catalog import EXEMPTABLE_CHECK_IDS, OVERRIDABLE_CHECK_IDS
+from nipoppy_pipeline_tools.catalog import OVERRIDABLE_CHECK_IDS, SAFETY_CHECK_IDS
 from nipoppy_pipeline_tools.findings import Severity, Tier
+from nipoppy_pipeline_tools.paths import repo_relative
 from nipoppy_pipeline_tools.zenodo import check_community_id
 
 CONFIG_DIRNAME = ".nipoppy-pipeline-tools"
@@ -30,15 +38,8 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-def _repo_relative(value: str) -> str:
-    """Return ``value`` as a normalized POSIX path inside the repo.
-
-    Raises ValueError for absolute paths and paths with ``..``.
-    """
-    path = PurePosixPath(value)
-    if path.is_absolute() or ".." in path.parts:
-        raise ValueError(f"Path must be relative to the repo root: {value}")
-    return str(path)
+# A Zenodo community's UUID, not its name.
+CommunityId = Annotated[str, AfterValidator(check_community_id)]
 
 
 # --- policy.yml -----------------------------------------------------------
@@ -61,17 +62,16 @@ class Exemption(_Model):
     @field_validator("check_id")
     @classmethod
     def _exemptable(cls, value: str) -> str:
-        if value not in EXEMPTABLE_CHECK_IDS:
+        if value not in SAFETY_CHECK_IDS:
             raise ValueError(
-                f"Check {value} can't be exempted; only "
-                f"{sorted(EXEMPTABLE_CHECK_IDS)} can."
+                f"Check {value} can't be exempted; only {sorted(SAFETY_CHECK_IDS)} can."
             )
         return value
 
     @field_validator("pipeline")
     @classmethod
     def _normalize_pipeline(cls, value: str) -> str:
-        return _repo_relative(value)
+        return repo_relative(value)
 
 
 class Policy(_Model):
@@ -136,14 +136,11 @@ class Policy(_Model):
 # --- setup.yml -------------------------------------------------------
 
 
-# Where the end-to-end job sees the caches. Use these paths as pipeline variable
+# Where the end-to-end job sees the caches (licenses/, templateflow/, data/ and
+# containers/<sha256 of image>.sif). Use paths under it as pipeline variable
 # values in setup.yml, e.g. /opt/pipeline-tools/licenses/freesurfer.txt. Where
 # the caches are elsewhere, $PIPELINE_TOOLS_MOUNT_ROOT replaces this prefix.
 E2E_MOUNT_ROOT = PurePosixPath("/opt/pipeline-tools")
-E2E_LICENSES_DIR = E2E_MOUNT_ROOT / "licenses"
-E2E_TEMPLATEFLOW_DIR = E2E_MOUNT_ROOT / "templateflow"
-E2E_DATA_DIR = E2E_MOUNT_ROOT / "data"
-E2E_CONTAINERS_DIR = E2E_MOUNT_ROOT / "containers"  # <sha256 of image>.sif
 
 
 _HPC_TIME = re.compile(r"^(?:(?P<days>\d+)-)?(?P<rest>\d+(?::\d+){0,2})$")
@@ -285,7 +282,7 @@ class PipelineSetup(_Model):
         "previous version of the same pipeline in the repo.",
     )
     e2e: EndToEndSetup | None = None
-    communities: list[str] = Field(
+    communities: list[CommunityId] = Field(
         default_factory=list,
         description="Ids of Zenodo communities that publish asks to include a new "
         "record of this pipeline in, besides the repo-wide communities.",
@@ -294,14 +291,7 @@ class PipelineSetup(_Model):
     @field_validator("reference")
     @classmethod
     def _relative_reference(cls, value: str | None) -> str | None:
-        return None if value is None else _repo_relative(value)
-
-    @field_validator("communities")
-    @classmethod
-    def _community_ids(cls, value: list[str]) -> list[str]:
-        for community_id in value:
-            check_community_id(community_id)
-        return value
+        return None if value is None else repo_relative(value)
 
 
 class PipelineEntry(PipelineSetup):
@@ -315,15 +305,24 @@ class PipelineEntry(PipelineSetup):
     versions: dict[str, PipelineSetup] = Field(default_factory=dict)
 
 
+_DEFAULT_SLURM = SlurmResources(mem="64G", cpus=8, time="12:00:00")
+
+
 class EndToEndDefaults(_Model):
     """Repo-wide end-to-end settings."""
 
     timeout_minutes: PositiveInt = 720
     slurm: SlurmResources = Field(
-        default_factory=lambda: SlurmResources(mem="64G", cpus=8, time="12:00:00"),
+        default_factory=lambda: _DEFAULT_SLURM,
         description="Resources of the job on a Slurm cluster, for what the steps' "
-        "HPC configs and e2e.slurm don't set.",
+        "HPC configs and e2e.slurm don't set. Unset fields keep their default: "
+        "64G, 8 CPUs, 12:00:00.",
     )
+
+    @field_validator("slurm")
+    @classmethod
+    def _fill_slurm(cls, value: SlurmResources) -> SlurmResources:
+        return value.merged_over(_DEFAULT_SLURM)
 
 
 class Setup(_Model):
@@ -337,7 +336,7 @@ class Setup(_Model):
     @field_validator("pipeline_globs")
     @classmethod
     def _relative_globs(cls, value: list[str]) -> list[str]:
-        return [_repo_relative(glob) for glob in value]
+        return [repo_relative(glob) for glob in value]
 
     mirror_path: str | None = Field(
         default=None,
@@ -346,20 +345,13 @@ class Setup(_Model):
         "extraction pipelines depend on when they aren't in this repo.",
     )
     e2e_defaults: EndToEndDefaults = Field(default_factory=EndToEndDefaults)
-    communities: list[str] = Field(
+    communities: list[CommunityId] = Field(
         default_factory=list,
         description="Ids of the Zenodo communities that publish asks to include "
         "every new record in; a pipeline's own communities are added. New versions "
         "stay in their record's communities.",
     )
     pipelines: dict[str, PipelineEntry] = Field(default_factory=dict)
-
-    @field_validator("communities")
-    @classmethod
-    def _community_ids(cls, value: list[str]) -> list[str]:
-        for community_id in value:
-            check_community_id(community_id)
-        return value
 
     def for_pipeline(self, name: str, version: str) -> PipelineSetup | None:
         """Return the setup for pipeline ``name`` at ``version``.
@@ -372,11 +364,9 @@ class Setup(_Model):
             return None
         if version in entry.versions:
             return entry.versions[version]
+        # Every field but versions, so that new fields aren't forgotten.
         return PipelineSetup(
-            variables=entry.variables,
-            reference=entry.reference,
-            e2e=entry.e2e,
-            communities=entry.communities,
+            **{name: getattr(entry, name) for name in PipelineSetup.model_fields}
         )
 
     def communities_for(self, name: str, version: str) -> list[str]:

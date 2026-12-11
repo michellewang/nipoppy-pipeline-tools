@@ -1,8 +1,8 @@
 # shellcheck shell=bash disable=SC2034  # read by the scripts that source it
 # Host settings for the end-to-end runner VM, installed as
 # /etc/pipeline-tools/host.conf (root:root 0644). Sourced by the scripts in
-# /usr/local/lib/pipeline-tools; unset values use the defaults in common.sh.
-# Changing a path here also needs setup-host.sh to be re-run.
+# /usr/local/lib/pipeline-tools; unset values use the defaults in common.sh and
+# lib.sh. Re-run setup-host.sh after changing a path (e.g. CACHE_ROOT).
 
 # Cache size limits, in GB (see prune-caches.sh). TemplateFlow and licenses are
 # never pruned.
@@ -38,7 +38,9 @@ TOOLS_REQUIREMENTS="openneuro-py templateflow"
 
 # Templates fetched into the TemplateFlow cache by setup-host.sh and refreshed
 # weekly. Pipelines run without network, so every template they use must be
-# here. "all" fetches every template (about 12 GB); otherwise list names.
+# here. "all" fetches every template (about 15 GB); otherwise list names,
+# separated by spaces; empty fetches none. Re-run setup-host.sh after changing
+# it.
 TEMPLATEFLOW_PREFETCH="all"
 
 # Where end-to-end jobs run: "local" on this host, or "slurm" as Slurm jobs on

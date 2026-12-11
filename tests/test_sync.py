@@ -143,6 +143,20 @@ class TestNewerVersion:
         assert ZenodoIds.read(repo / "zenodo_ids.json").concepts["c1"].record_id == "11"
 
 
+class TestNotMirroredYet:
+    def test_recorded_version_not_rolled_back(self, tmp_path, mirror):
+        # Just published as 11; the mirror still only knows 10.
+        _add_record(mirror, "c1", "10", V1)
+        _write_index(mirror, [{"concept": "c1", "latest": "10", "files": V1}])
+        repo = _repo(tmp_path, V2, {"c1": {"path": PATH, "record_id": "11"}})
+        before = (repo / "zenodo_ids.json").read_text()
+        summary = _sync(repo, mirror)
+        assert "## Not in the mirror yet" in summary
+        assert "version 11 not in the mirror yet" in summary
+        assert (repo / PATH / "b.json").read_text() == "two"
+        assert (repo / "zenodo_ids.json").read_text() == before
+
+
 class TestOtherPipeline:
     def test_newer_version_of_another_pipeline_version_not_applied(
         self, tmp_path, mirror
@@ -285,6 +299,25 @@ class TestDryRun:
         assert (repo / PATH / "a.json").exists()
 
 
+class TestZenodoIdsOption:
+    def test_relative_to_current_directory(self, tmp_path, newer_mirror, monkeypatch):
+        repo = _repo(tmp_path, V1)
+        (repo / "meta").mkdir()
+        ids = repo / "meta" / "ids.json"
+        ids.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "concepts": {"c1": {"path": PATH, "record_id": "10"}},
+                }
+            )
+        )
+        monkeypatch.chdir(repo / "meta")
+        summary = _sync(repo, newer_mirror, "--zenodo-ids", "ids.json")
+        assert "10 -> 11" in summary
+        assert ZenodoIds.read(ids).concepts["c1"].record_id == "11"
+
+
 class TestErrors:
     def test_other_major_index_version_fails(self, tmp_path, mirror):
         _write_index(mirror, [])
@@ -297,6 +330,17 @@ class TestErrors:
         )
         assert result.exit_code == 2
         assert "schema_version" in result.output
+
+    @pytest.mark.parametrize("path", ["", ".", "/abs", "../outside", "a/../.."])
+    def test_path_outside_repo_fails(self, tmp_path, newer_mirror, path):
+        repo = _repo(tmp_path, V1, {"c1": {"path": path, "record_id": "10"}})
+        result = CliRunner().invoke(
+            main,
+            ["pull", "--repo-root", str(repo), "--mirror", str(newer_mirror)],
+        )
+        assert result.exit_code == 2
+        assert "inside the repo" in result.output
+        assert (repo / PATH / "a.json").exists() and (repo / ".git").exists()
 
     def test_missing_mirror_fails(self, tmp_path):
         repo = _repo(tmp_path, V1)

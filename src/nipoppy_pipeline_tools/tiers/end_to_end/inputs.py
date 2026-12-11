@@ -16,13 +16,13 @@ from typing import Any
 
 from nipoppy.env import PipelineTypeEnum
 
+from nipoppy_pipeline_tools import registry
 from nipoppy_pipeline_tools.bundle import Bundle, relative_path
 from nipoppy_pipeline_tools.config import EndToEndSetup, SlurmResources
 from nipoppy_pipeline_tools.findings import Tier
 from nipoppy_pipeline_tools.tiers.base import CheckContext, SkipCheck, SkipTier
+from nipoppy_pipeline_tools.tiers.common import container_uri
 from nipoppy_pipeline_tools.tiers.end_to_end import hpc
-from nipoppy_pipeline_tools.tiers.simulation import registry
-from nipoppy_pipeline_tools.tiers.simulation.checks import container_uri
 
 INPUTS_ENV = "PIPELINE_TOOLS_E2E_INPUTS"
 INPUTS_SCHEMA_VERSION = 1
@@ -65,7 +65,7 @@ def setup_for(bundle: Bundle, ctx: CheckContext) -> EndToEndSetup:
             f"{bundle.pipeline_version} in setup.yml."
         )
     if bundle.pipeline_type != PipelineTypeEnum.PROCESSING:
-        kind = bundle.pipeline_type.value if bundle.pipeline_type else "unknown"
+        kind = bundle.pipeline_type_value or "unknown"
         raise SkipTier(f"The end-to-end tier doesn't support {kind} pipelines yet.")
     return pipeline_setup.e2e
 
@@ -88,11 +88,10 @@ def image_digest(bundle: Bundle, ctx: CheckContext) -> str:
         raise SkipTier(skip.reason) from skip
     if not uri:
         raise SkipTier("The pipeline has no CONTAINER_INFO.URI.")
-    image = registry.parse_image(uri)
-    if image is None or "[[" in uri:
-        raise SkipTier(f"Can't resolve a digest for the image {uri}.")
     try:
-        return f"{image.name}@{registry.resolve_digest(image)}"
+        return registry.resolve_uri(uri)
+    except registry.UnresolvableImageError as error:
+        raise SkipTier(str(error)) from error
     except (registry.ImageNotFoundError, registry.RegistryUnavailableError) as error:
         raise SkipTier(f"Can't resolve the digest of {uri}: {error}") from error
 

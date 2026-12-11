@@ -7,16 +7,13 @@ render each step with ``simulate=True``. No container runs and nothing is pulled
 
 from __future__ import annotations
 
-import logging
 import subprocess
-import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest import mock
 
-from nipoppy.config.main import Config
 from nipoppy.container import ContainerHandler
 from nipoppy.env import PipelineTypeEnum
 from nipoppy.layout import DatasetLayout
@@ -33,6 +30,13 @@ from nipoppy_pipeline_tools.nipoppy_cli import (
     init_study,
     install_pipeline,
 )
+from nipoppy_pipeline_tools.tiers.common import (
+    VariablesFor,
+    describe,
+    quiet_nipoppy,
+    set_variables,
+    simulated_runner,
+)
 
 PARTICIPANT_ID = "01"
 SESSION_ID = "01"
@@ -47,7 +51,6 @@ RUNNER_CLASSES = {
 GENERATED_COMMAND_HEADER = "Generated Command:"
 
 # Pipeline name and version -> variable values from setup.yml.
-VariablesFor = Callable[[str, str], dict[str, str]]
 
 
 class MissingDependencyError(Exception):
@@ -92,15 +95,12 @@ class SimulationResult:
     """Simulation of every step of one bundle.
 
     ``missing_variables`` are variables the bundle declares but setup.yml
-    doesn't provide. ``container_uri`` is CONTAINER_INFO.URI as Nipoppy renders
-    it. ``error`` is set if the bundle couldn't be installed or
+    doesn't provide. ``error`` is set if the bundle couldn't be installed or
     read, in which case ``steps`` is empty.
     """
 
-    bundle_path: Path
     study_root: Path
     pipeline_version: str
-    container_uri: str | None = None
     steps: dict[str, StepResult] = field(default_factory=dict)
     missing_variables: list[str] = field(default_factory=list)
     error: str | None = None
@@ -149,7 +149,7 @@ def simulate_bundle(
         If an extraction pipeline depends on a processing bundle that is
         neither in ``bundles`` nor in the mirror at ``mirror_root``.
     """
-    result = SimulationResult(bundle.path, study_root, bundle.pipeline_version)
+    result = SimulationResult(study_root, bundle.pipeline_version)
     runner_class = RUNNER_CLASSES.get(bundle.pipeline_type)
     if runner_class is None:
         result.error = f"{CONFIG_FILENAME} has no valid PIPELINE_TYPE."
@@ -173,9 +173,7 @@ def simulate_bundle(
             result.error = f"Could not install the pipeline: {describe(error)}"
             return result
         try:
-            steps, result.container_uri = _read_pipeline(
-                runner_class, bundle, study_root
-            )
+            steps = _step_names(runner_class, bundle, study_root)
         except Exception as error:
             result.error = f"Could not load the pipeline config: {describe(error)}"
             return result
@@ -219,46 +217,10 @@ def _create_study(study_root: Path):
     return layout
 
 
-def set_variables(
-    fpath_config: Path, sources: list[Path], variables_for: VariablesFor
-) -> list[str]:
-    """Set the variables of every installed pipeline from setup.yml.
-
-    Variables setup.yml doesn't provide are removed rather than left null, so
-    that Nipoppy renders the command with ``[[NAME]]`` in it instead of
-    refusing to run. Returns the missing variables of the first pipeline.
-    """
-    config = Config.load(fpath_config, apply_substitutions=False)
-    missing: list[str] = []
-    for index, source in enumerate(sources):
-        installed = Bundle.from_dir(source)
-        args = (
-            installed.pipeline_type,
-            installed.pipeline_name,
-            installed.pipeline_version,
-        )
-        declared = config.PIPELINE_VARIABLES.get_variables(*args)
-        provided = variables_for(installed.pipeline_name, installed.pipeline_version)
-        config.PIPELINE_VARIABLES.set_variables(
-            *args, {k: provided[k] for k in declared if k in provided}
-        )
-        if index == 0:
-            missing = sorted(k for k in declared if k not in provided)
-    config.save(fpath_config)
-    return missing
-
-
-def _read_pipeline(
-    runner_class: type, bundle: Bundle, study_root: Path
-) -> tuple[list[str], str | None]:
-    """Return the step names and the container URI of the installed pipeline."""
-    config = runner_class(
-        dpath_root=study_root,
-        pipeline_name=bundle.pipeline_name,
-        pipeline_version=bundle.pipeline_version,
-        simulate=True,
-    ).pipeline_config
-    return [step.NAME for step in config.STEPS], config.CONTAINER_INFO.URI
+def _step_names(runner_class: type, bundle: Bundle, study_root: Path) -> list[str]:
+    """Return the step names of the installed pipeline."""
+    config = simulated_runner(runner_class, bundle, study_root).pipeline_config
+    return [step.NAME for step in config.STEPS]
 
 
 def _simulate_step(
@@ -266,13 +228,7 @@ def _simulate_step(
 ) -> StepResult:
     result = StepResult(step)
     try:
-        probe = runner_class(
-            dpath_root=study_root,
-            pipeline_name=bundle.pipeline_name,
-            pipeline_version=bundle.pipeline_version,
-            pipeline_step=step,
-            simulate=True,
-        )
+        probe = simulated_runner(runner_class, bundle, study_root, pipeline_step=step)
         step_config = probe.pipeline_step_config
         if step_config.DESCRIPTOR_FILE is None and step_config.INVOCATION_FILE is None:
             result.no_command = True
@@ -284,14 +240,13 @@ def _simulate_step(
         [(participant_id, session_id)] = probe.apply_analysis_level(
             [(PARTICIPANT_ID, SESSION_ID)], step_config.ANALYSIS_LEVEL
         )
-        runner = runner_class(
-            dpath_root=study_root,
-            pipeline_name=bundle.pipeline_name,
-            pipeline_version=bundle.pipeline_version,
+        runner = simulated_runner(
+            runner_class,
+            bundle,
+            study_root,
             pipeline_step=step,
             participant_id=participant_id,
             session_id=session_id,
-            simulate=True,
         )
         _capture(runner, result)
         _touch_container(runner, study_root)
@@ -382,37 +337,3 @@ def _no_host_side_effects() -> Iterator[None]:
                 mock.patch.object(ContainerHandler, name, lambda self: None)
             )
         yield
-
-
-@contextmanager
-def quiet_nipoppy() -> Iterator[None]:
-    """Silence Nipoppy's console logging and warnings; drop added log handlers.
-
-    A filter is used rather than handler levels, since every Nipoppy workflow
-    resets the level of its console handler.
-    """
-    logger = logging.getLogger("nipoppy")
-    handlers = list(logger.handlers)
-    for handler in handlers:
-        handler.addFilter(_drop_record)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            yield
-    finally:
-        for handler in list(logger.handlers):
-            if handler not in handlers:
-                handler.close()
-                logger.removeHandler(handler)
-        for handler in handlers:
-            handler.removeFilter(_drop_record)
-
-
-def _drop_record(record: logging.LogRecord) -> bool:
-    return False
-
-
-def describe(error: BaseException) -> str:
-    """Return the error as ``Type: message``."""
-    message = str(error).strip() or type(error).__name__
-    return f"{type(error).__name__}: {message}"
