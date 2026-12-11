@@ -140,6 +140,12 @@ jobs:
         run: &install-tools |
           set -euo pipefail
           if [[ $VERSION =~ ^[0-9a-f]{40}$ ]]; then
+            # Called by an annotated tag, job.workflow_sha is the tag object's
+            # SHA, which uv refuses: use the commit the tag points to.
+            VERSION=$(git ls-remote --tags "https://github.com/$REPO" | awk -v sha="$VERSION" '
+              {ref[$2] = $1}
+              $1 == sha && $2 !~ /\^\{\}$/ {tag = $2}
+              END {print (tag != "" && (tag "^{}") in ref) ? ref[tag "^{}"] : sha}')
             packages=("nipoppy-pipeline-tools @ git+https://github.com/$REPO@$VERSION")
           else
             packages=("nipoppy-pipeline-tools==$VERSION")
