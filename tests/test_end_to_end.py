@@ -488,6 +488,51 @@ def test_run_logged_strips_line_padding(tmp_path):
     assert not log.with_name("step.log.partial").exists()
 
 
+def test_run_logged_hides_only_nipoppys_substitution_warning(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONWARNINGS", "default")
+    log = tmp_path / "step.log"
+    script = (
+        "import warnings\n"
+        "from nipoppy.utils.utils import process_template_str\n"
+        "process_template_str('[[NIPOPPY_BIDS_SESSION_ID]]', objs=[])\n"
+        "warnings.warn('other warning')\n"
+    )
+    e2e_run.run_logged([sys.executable, "-c", script], log, 60)
+    text = log.read_text()
+    assert "Unable to replace" not in text
+    assert "other warning" in text
+
+
+def _failed_run(log):
+    return e2e_run.ProcessRun(
+        exit_code=1, runtime_seconds=1.0, peak_memory_mb=1.0, timed_out=False, log=log
+    )
+
+
+def test_log_excerpt_prefers_nipoppys_log(tmp_path):
+    log = tmp_path / "logs" / "default.log"
+    nipoppy_log = tmp_path / "logs" / "nipoppy-default" / "run.log"
+    nipoppy_log.parent.mkdir(parents=True)
+    log.write_text("captured\n")
+    lines = [f"line {i}" for i in range(100)] + ["x" * 1000]
+    nipoppy_log.write_text("\n".join(lines) + "\n")
+
+    path, text = e2e_run.log_excerpt(_failed_run(log))
+
+    assert path == nipoppy_log
+    excerpt = text.splitlines()
+    assert len(excerpt) == e2e_run.LOG_EXCERPT_LINES
+    assert excerpt[0] == f"line {101 - e2e_run.LOG_EXCERPT_LINES}"
+    assert excerpt[-1] == "x" * (e2e_run.LOG_EXCERPT_LINE_CHARS - 3) + "..."
+
+
+def test_log_excerpt_without_nipoppys_log(tmp_path):
+    log = tmp_path / "default.log"
+    log.write_text("Error: bad config\n")
+
+    assert e2e_run.log_excerpt(_failed_run(log)) == (log, "Error: bad config")
+
+
 def test_run_logged_copies_changed_nipoppy_logs(tmp_path):
     logs = tmp_path / "study" / "logs"
     (logs / "old").mkdir(parents=True)

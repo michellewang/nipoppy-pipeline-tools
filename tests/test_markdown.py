@@ -218,6 +218,66 @@ class TestRenderMarkdown:
         assert "more not shown" in text
         assert "### Failures" in text
 
+    def test_many_pipelines_show_only_those_with_findings(self):
+        bundles = [
+            make_bundle_report(
+                f"pipelines/processing/tool-{i}",
+                static=tier_result(Tier.STATIC, TierStatus.PASSED),
+            )
+            for i in range(12)
+        ]
+        bundles[3].tiers["static"] = tier_result(
+            Tier.STATIC, TierStatus.FAILED, [finding()]
+        )
+        bundles[7].tiers["static"] = tier_result(
+            Tier.STATIC, TierStatus.PASSED, [finding(blocking=False)]
+        )
+        text = make_report(bundles).to_markdown()
+        assert "`pipelines/processing/tool-3`" in text
+        assert "`pipelines/processing/tool-7`" in text
+        assert "`pipelines/processing/tool-0`" not in text
+        assert "10 other pipelines passed with no warnings." in text
+
+    def test_many_passed_pipelines_have_no_table(self):
+        bundles = [
+            make_bundle_report(
+                f"pipelines/processing/tool-{i}",
+                static=tier_result(Tier.STATIC, TierStatus.PASSED),
+            )
+            for i in range(12)
+        ]
+        text = make_report(bundles).to_markdown()
+        assert "| Bundle |" not in text
+        assert "12 other pipelines passed with no warnings." in text
+
+    def test_few_pipelines_are_all_shown(self):
+        bundles = [
+            make_bundle_report(
+                f"pipelines/processing/tool-{i}",
+                static=tier_result(Tier.STATIC, TierStatus.PASSED),
+            )
+            for i in range(3)
+        ]
+        text = make_report(bundles).to_markdown()
+        assert all(f"`pipelines/processing/tool-{i}`" in text for i in range(3))
+        assert "other pipelines passed" not in text
+
+    def test_log_excerpts_are_shown(self):
+        bundle = make_bundle_report(
+            BUNDLE,
+            **{
+                "end-to-end": tier_result(
+                    Tier.END_TO_END,
+                    TierStatus.FAILED,
+                    [finding("end-to-end/run")],
+                    extras={"log_excerpts": {"logs/default.log": "KeyError: 'TR'"}},
+                )
+            },
+        )
+        text = make_report([bundle]).to_markdown()
+        assert "<summary>End of <code>logs/default.log</code></summary>" in text
+        assert "```\nKeyError: 'TR'\n```" in text
+
     def test_small_limit_cuts_hard(self):
         bundle = make_bundle_report(
             static=tier_result(Tier.STATIC, TierStatus.FAILED, [finding()])
@@ -300,6 +360,55 @@ class TestChangedSince:
             "pipelines/processing/a-1.0.0",
             "pipelines/processing/b-1.0.0",
         ]
+
+    def _commit_setup(self, repo, text, message):
+        (repo / ".nipoppy-pipeline-tools").mkdir(exist_ok=True)
+        (repo / ".nipoppy-pipeline-tools" / "setup.yml").write_text(text)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", message)
+
+    def test_setup_entry_change_checks_that_pipeline(self, repo, tmp_path):
+        self._commit_setup(repo, "pipelines:\n  a: {}\n  b: {}\n", "add setup")
+        self._commit_setup(
+            repo,
+            "# comment\npipelines:\n  a: {}\n  b:\n    variables: {X: y}\n",
+            "change b",
+        )
+        report = tmp_path / "r.json"
+        result = check(repo, "--changed-since", "HEAD~1", "--report", report)
+        assert result.exit_code == 0, result.output
+        assert reported_paths(report) == ["pipelines/processing/b-1.0.0"]
+
+    @pytest.mark.parametrize(
+        ("path", "text"),
+        [
+            ("update_history.json", '{"a": ["1.0.0"]}\n'),
+            ("setup.yml", "communities: [3f2504e0-4f89-41d3-9a0c-0305e82c3301]\n"),
+            ("setup.yml", "# only a comment\n"),
+        ],
+    )
+    def test_config_change_for_no_pipeline(self, repo, tmp_path, path, text):
+        (repo / ".nipoppy-pipeline-tools").mkdir(exist_ok=True)
+        (repo / ".nipoppy-pipeline-tools" / path).write_text(text)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "change config")
+        report = tmp_path / "r.json"
+        result = check(repo, "--changed-since", "HEAD~1", "--report", report)
+        assert result.exit_code == 0, result.output
+        assert reported_paths(report) == []
+
+    def test_policy_change_checks_every_pipeline(self, repo, tmp_path):
+        (repo / ".nipoppy-pipeline-tools").mkdir(exist_ok=True)
+        (repo / ".nipoppy-pipeline-tools" / "policy.yml").write_text(
+            "script_pipelines: [a]\n"
+        )
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "change policy")
+        report = tmp_path / "r.json"
+        result = check(repo, "--changed-since", "HEAD~1", "--report", report)
+        assert result.exit_code == 0, result.output
+        assert "policy.yml changed" in result.output
+        assert len(reported_paths(report)) == 2
 
     def test_no_changed_bundles_is_not_an_error(self, repo, tmp_path):
         (repo / "README.md").write_text("x")
